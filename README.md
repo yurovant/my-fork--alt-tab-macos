@@ -114,6 +114,8 @@ scripts/codesign/setup_local.sh
 
 Run it only once: every run adds another identity with the same name. Step 2 removes the `codesign.*` files this step leaves in the repository root.
 
+Keep exactly one `Local Self-Signed` identity. If the check lists more, delete the extras in Keychain Access (login keychain, My Certificates). Every new certificate changes the app's signature, and then you must grant Accessibility again (see [Permissions](#permissions)).
+
 4. Build the Release version:
 
 ```sh
@@ -138,17 +140,25 @@ Use Release day to day. `bash ai/build.sh` builds Debug, which is for developmen
 codesign --verify --deep --strict DerivedData/Build/Products/Release/AltTab.app
 ```
 
-6. Quit any running AltTab, then launch the build:
+6. Quit every running AltTab, replace the copy in `/Applications` with the new build, then launch it:
 
 ```sh
 pkill -x AltTab
 ```
 
 ```sh
-open DerivedData/Build/Products/Release/AltTab.app
+rm -rf /Applications/AltTab.app
 ```
 
-The official AltTab uses the same bundle ID, and therefore the same settings, so quit it too.
+```sh
+cp -R DerivedData/Build/Products/Release/AltTab.app /Applications/
+```
+
+```sh
+open /Applications/AltTab.app
+```
+
+Run only this copy. Every AltTab build, the official app included, uses the bundle ID `com.lwouis.alt-tab-macos`, so all copies share the same settings and the same Accessibility permission. Two copies signed with different certificates make the permission prompt keep coming back (see [Permissions](#permissions)).
 
 7. Run the unit tests:
 
@@ -158,13 +168,45 @@ bash ai/test.sh
 
 ### Permissions
 
-A new signing certificate changes the app's signature, so macOS may keep a stale permission entry. Reset it, then relaunch and grant the permission when asked:
+AltTab needs Accessibility to switch windows, so the "AltTab requires some permissions" window stays open until it has it. It can't be turned off. Screen Recording is optional and skipped by default.
+
+macOS ties the Accessibility permission to the bundle ID **and** the signing certificate. The prompt keeps coming back after you grant it when:
+
+- Another copy of AltTab, signed with a different certificate, is running or was granted permission last. For example an older build in `/Applications`, the DerivedData build, or the official app.
+- The app was rebuilt with a new `Local Self-Signed` certificate.
+
+List the running and installed copies:
+
+```sh
+pgrep -fl AltTab.app
+```
+
+```sh
+mdfind "kMDItemCFBundleIdentifier == 'com.lwouis.alt-tab-macos'"
+```
+
+Check which certificate signed a copy. The `certificate leaf` hash must be the same for the copy you run every time:
+
+```sh
+codesign -dr - /Applications/AltTab.app
+```
+
+To fix it, keep only the `/Applications` copy (build step 6), then reset the permission, relaunch, and grant it when asked:
 
 ```sh
 pkill -x AltTab
+```
+
+```sh
 tccutil reset Accessibility com.lwouis.alt-tab-macos
+```
+
+```sh
 tccutil reset ScreenCapture com.lwouis.alt-tab-macos # only if you use Screen Recording
-open DerivedData/Build/Products/Release/AltTab.app
+```
+
+```sh
+open /Applications/AltTab.app
 ```
 
 ### Debug build and QA panel
@@ -188,11 +230,13 @@ The trial scenarios fake a trial day in memory. That overrides the fork's Pro un
 - Quitting the app clears the faked trial. "Reset trial state and clock" in the panel does not: it only resets the prompt flags and the clock.
 - The scenarios also write `proTransition.*` flags to the `com.lwouis.alt-tab-macos.license` defaults. They are harmless, since the fork always reports Pro, and the panel's reset clears them.
 
+Debug is signed with the same certificate, so switching between Debug and Release keeps the permission. If the prompt comes back anyway, see [Permissions](#permissions).
+
 To go back to the Release app:
 
 ```sh
 pkill -x AltTab
-open DerivedData/Build/Products/Release/AltTab.app
+open /Applications/AltTab.app
 ```
 
 ### Settings backup
@@ -211,6 +255,7 @@ defaults import com.lwouis.alt-tab-macos ~/alttab-prefs-backup.plist # restore; 
 | `CodeSign … invalid or unsupported format for signature`, or a `*.cstemp` file named in the error                    | A previous build failed partway through and left a partly signed file                  | Clean (build step 2), then build again                                                                                                                                  |
 | `CoreSimulator is out of date`, `DVTCoreDeviceCore` errors                                                           | Xcode was updated without installing its components                                    | Prerequisites step 3                                                                                                                                                    |
 | `Command CodeSign failed`, with no `Local Self-Signed` identity                                                      | No local certificate                                                                   | Build step 3                                                                                                                                                            |
+| "AltTab requires some permissions" keeps coming back after granting Accessibility                                  | Another AltTab copy signed with a different certificate, or a new certificate           | See [Permissions](#permissions)                                                                                                                                         |
 
 ### Fixing CRLF line endings
 
