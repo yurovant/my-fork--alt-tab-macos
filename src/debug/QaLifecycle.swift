@@ -14,6 +14,7 @@ enum QaLifecycle {
     static var finishedLaunching = false
     static var actions = [String]()
     static var launchCount = 0
+    private static var openSettingsWhenReminderIsQueued = false
     private static let permissionLock = NSLock()
     private static var permissionValues: [Bool] = {
         let mode = CommandLine.arguments.first { $0.hasPrefix("--qa-permissions=") }
@@ -26,6 +27,13 @@ enum QaLifecycle {
         default: return [true, true, false, false]
         }
     }()
+
+    private static var partialAccess = false
+    static func controlAccess() -> AccessibilityPermission.Access {
+        permissionLock.lock()
+        defer { permissionLock.unlock() }
+        return permissionValues[0] ? .full : (partialAccess ? .partial : .ungranted)
+    }
 
     static func permission(_ index: Int) -> Bool {
         permissionLock.lock()
@@ -47,6 +55,16 @@ enum QaLifecycle {
     static var licenseService: String { "\(App.bundleIdentifier).qa.lifecycle.\(session!)" }
     static var licenseSuite: String { "\(App.bundleIdentifier).qa.lifecycle.\(session!)" }
 
+    static func switcherDidConfirmSelection() {
+        guard openSettingsWhenReminderIsQueued,
+              case .showLateReminder = ProTransitionManager.shared.pendingPromptForQa else { return }
+        openSettingsWhenReminderIsQueued = false
+        // The VM can spend the entire dismissal delay returning an external observation.
+        // Enter the real Settings action while the reminder is still queued.
+        actions.append("openSettingsWithQueuedLateReminder")
+        App.showSettingsWindow()
+    }
+
     struct Request: Decodable {
         let action: String
         var day: Int?
@@ -60,7 +78,18 @@ enum QaLifecycle {
         var seconds: Double?
         var seen: [String]?
         var accessibility: Bool?
+        var partialAccess: Bool?
+        var guideScene: PermissionGuide.Snapshot?
         var screenRecording: Bool?
+        var failures: Int?
+        var lateReminderArm: String?
+    }
+
+    struct LateReminderSnapshot: Codable {
+        let arm: String?
+        let opportunityAt: Double?
+        let optedOut: Bool
+        let lastMessageAt: Double?
     }
 
     struct Surface: Codable {
@@ -75,6 +104,11 @@ enum QaLifecycle {
     }
 
     struct Snapshot: Codable {
+        var permissionGuideScenes = true
+        var permissionAnchor: CGRect? = PermissionGuide.anchorForQA
+        var permissionHint: String? = PermissionGuide.hintForQA
+        var recoveryFailures: Int? = StartupRecovery.recordedFailuresForQa
+        var recoveryPending: Bool? = StartupRecovery.retryDelay != nil
         let session: String
         let pid: Int32
         let ready: Bool
@@ -97,6 +131,7 @@ enum QaLifecycle {
         let switcher: Bool
         let actions: [String]
         let surfaces: [Surface]
+        var lateReminder: LateReminderSnapshot? = nil
         let error: String?
     }
 
@@ -126,15 +161,19 @@ enum QaLifecycle {
         case "schedule":
             // A launch draws the menu bar icon before it arms the scheduler.
             Menubar.menubarIconCallback(nil)
-            ProTransitionManager.shared.onAppLaunchComplete()
+            ProTransitionManager.shared.rescheduleForQa()
         case "permissions":
             permissionLock.lock()
-            if let value = r.accessibility { permissionValues[0] = value }
+            if let value = r.accessibility { permissionValues[0] = value; partialAccess = false }
+            if let value = r.partialAccess { partialAccess = value }
             if let value = r.screenRecording { permissionValues[1] = value }
             permissionLock.unlock()
             SystemPermissions.checkPermissionsSoon()
+        case "permission-guide-scene": PermissionGuide.sceneForQA = r.guideScene
+        case "dismiss-permission-guide": PermissionGuide.dismissForQA()
         case "open-permissions": App.showPermissionsWindow()
         case "open-settings": App.showSettingsWindow()
+        case "open-settings-with-queued-late-reminder": openSettingsWhenReminderIsQueued = true
         case "request-accessibility": AccessibilityPermission.request()
         case "request-screen": ScreenRecordingPermission.request()
         case "skip-screen": ScreenRecordingPermission.waive()
@@ -147,12 +186,18 @@ enum QaLifecycle {
             guard let key = r.key, let value = r.value, ["appearanceStyle", "appearanceSize", "shortcutStyle", "screenRecordingPermissionSkipped"].contains(key) else { throw QaError("Unsupported preference") }
             Preferences.set(key, value)
         case "keychain": try keychainRoundTrip()
+        case "input-failure":
+            try StartupRecovery.configureForQa(control: r.text ?? "", recoverAfter: r.failures)
         case "close": closeSurfaces()
         default: throw QaError("Unknown lifecycle action")
         }
     }
 
     private static func seed(_ r: Request) throws {
+        if let arm = r.lateReminderArm, LateReminderExperiment.Arm(rawValue: arm) == nil {
+            throw QaError("Unsupported late reminder arm")
+        }
+        openSettingsWhenReminderIsQueued = false
         App.hideUi()
         closeSurfaces()
         OnboardingPopover.closeForQa()
@@ -167,6 +212,7 @@ enum QaLifecycle {
         let clock = Calendar.current.date(bySettingHour: r.hour ?? 10, minute: 0, second: 0, of: Date())!
         now = clock
         store.set(clock.addingTimeInterval(-Double((r.day ?? 1) - 1) * 86400).timeIntervalSince1970, forKey: "trialStartDate")
+        if let arm = r.lateReminderArm { store.set(arm, forKey: "lateReminder.arm") }
         ProTransitionState.markFreshInstallIfUnknown(r.fresh ?? true)
         manager.hasSeenWelcome = r.welcome ?? true
         for key in r.seen ?? [] {
@@ -256,6 +302,11 @@ enum QaLifecycle {
     static func cleanup(_ session: String) -> Int32 {
         guard let id = UUID(uuidString: session)?.uuidString else { return 2 }
         let name = App.bundleIdentifier + ".qa.lifecycle." + id
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(App.bundleIdentifier + "/qa/" + id)
+        if FileManager.default.fileExists(atPath: root.path) {
+            do { try FileManager.default.removeItem(at: root) } catch { return 1 }
+        }
         let status = SystemKeychain(service: name).removeAll()
         guard status == errSecSuccess || status == errSecItemNotFound else { return 1 }
         UserDefaults.standard.removePersistentDomain(forName: name)
@@ -289,7 +340,11 @@ enum QaLifecycle {
             day: license.daysSinceTrialStart + 1, welcomeSeen: manager.hasSeenWelcome,
             completed: Preferences.settingsWindowShownOnFirstLaunch, pending: manager.hasPendingPrompt,
             freePass: manager.isFreePassSessionActive, badge: manager.shouldShowBadgeDot, badgeDrawn: Menubar.badgeDotLayer != nil, switcher: TilesPanel.shared?.isVisible == true,
-            actions: actions, surfaces: surfaces, error: error)
+            actions: actions, surfaces: surfaces, lateReminder: LateReminderSnapshot(
+                arm: license.defaults.string(forKey: "lateReminder.arm"),
+                opportunityAt: (license.defaults.object(forKey: "lateReminder.opportunityAt") as? Date)?.timeIntervalSince1970,
+                optedOut: manager.userOptedOut,
+                lastMessageAt: (license.defaults.object(forKey: "proJourney.lastMessageAt") as? Date)?.timeIntervalSince1970), error: error)
     }
 
     struct QaError: Error, CustomStringConvertible {

@@ -17,6 +17,7 @@
 "Active app" = "Активное приложение";
 "Active App Only" = "Текущая программа";
 "Active screen" = "Активный экран";
+"Add" = "Добавить";
 "Add a pattern" = "Добавить шаблон";
 "Add a running app" = "Добавить запущенное приложение";
 "Add an app from disk" = "Добавить приложение с диска";
@@ -31,8 +32,10 @@
 "Allowed" = "Разрешено";
 "Alphabetical Order" = "По алфавиту";
 "AltTab crashed last time you used it. Sending a crash report will help get the issue fixed" = "В прошлый раз AltTab завершился со сбоем. Отправка отчёта о сбое поможет устранить проблему";
+"AltTab doesn’t support app-specific access. Click %@" = "AltTab не поддерживает доступ только к отдельным приложениям\nНажмите %@";
 "AltTab is ready" = "AltTab готов";
 "AltTab is running without Screen Recording permissions. %@ won’t show." = "AltTab работает без разрешения на запись экрана. %@ не будут отображаться.";
+"AltTab needs access to all apps to switch between their windows." = "Для переключения между окнами всех приложений AltTab нужен доступ к этим приложениям.";
 "AltTab preferences file is a symlink. macOS doesn’t support symlink for preferences. Please use a valid file instead of a symlink here:" = "Файл настроек AltTab является символической ссылкой. macOS не поддерживает символические ссылки для настроек. Используйте здесь обычный файл вместо символической ссылки:";
 "AltTab preferences file isn’t writable by your account. Please fix ownership and permissions of the file here:" = "Файл настроек AltTab недоступен для записи под вашей учётной записью. Исправьте владельца и права доступа к файлу здесь:";
 "AltTab Pro" = "AltTab Pro";
@@ -74,6 +77,9 @@
 "Check permissions…" = "Проверить разрешения…";
 "Choose a style" = "Выбрать стиль";
 "Choose which windows to switch between" = "Выберите, между какими окнами переключаться";
+"Click %1$@ below the app list, then choose %2$@" = "Нажмите %1$@ под списком приложений\nЗатем выберите %2$@";
+"Click %1$@ in each section, then click %2$@" = "Нажмите %1$@ в каждом разделе\nЗатем нажмите %2$@";
+"Click %@" = "Нажмите %@";
 "Close" = "Закрыть";
 "Close window" = "Закрыть окно";
 "Conflicting shortcut" = "Конфликт сочетания клавиш";
@@ -95,7 +101,7 @@
 "Deactivate license on this machine" = "Деактивировать лицензию на этом компьютере";
 "Deactivation failed" = "Не удалось деактивировать";
 "Deactivation was rejected by the server." = "Сервер отклонил деактивацию.";
-"Debug tools" = "Инструменты отладки";
+"Debug Logs" = "Журналы отладки";
 "Device Control" = "Управление устройством";
 "Dinner" = "Ужин";
 "Disabled" = "Отключено";
@@ -199,6 +205,7 @@
 "Order windows by" = "Сортировка окон";
 "Ordering & Grouping" = "Сортировка и группировка";
 "Overridden in Shortcut:" = "Переопределено в сочетании клавиш:";
+"Override System Protections" = "Обойти защиту системы";
 "Paste your license key:" = "Вставьте лицензионный ключ:";
 "Photos" = "Фото";
 "Pick a machine to deactivate so you can activate here." = "Выберите компьютер для деактивации, чтобы активировать здесь.";
@@ -240,6 +247,8 @@
 "Search — find a window by typing" = "Поиск — найдите окно по тексту";
 "Searches started during your trial: %@" = "Поиски, начатые за пробный период: %@";
 "See your windows in a compact list" = "Просматривайте окна в компактном списке";
+"Select %1$@ then click %2$@" = "Выберите %1$@ и нажмите %2$@";
+"Select %1$@, then click %2$@ to remove its limited access" = "Выберите %1$@\nНажмите %2$@, чтобы удалить ограниченное разрешение";
 "Select next window" = "Выбрать следующее окно";
 "Select previous window" = "Выбрать предыдущее окно";
 "Select windows on mouse hover" = "Выбирать окна при наведении курсора";
@@ -269,7 +278,6 @@
 "Show only %@ windows (active app)" = "Показать только окна %@ (активное приложение)";
 "Show separate window for each tab" = "Отдельное окно для каждой вкладки";
 "Show single window for all tabs" = "Одно окно для всех вкладок";
-"Show the search hint" = "Показывать подсказку о поиске";
 "Show titles" = "Показывать заголовки";
 "Show windows from applications" = "Показывать окна приложений";
 "Show windows from screens" = "Показывать окна с экранов";
@@ -288,6 +296,7 @@
 "Switch between 3 different styles. You can customize them." = "Переключайтесь между 3 различными стилями. Их можно настроить.";
 "Sync with global value" = "Синхронизировать с общим значением";
 "System" = "Система";
+"System & App Protection Override" = "Обход защиты системы и приложений";
 "System Default" = "По умолчанию";
 "That's it" = "Готово";
 "The application needs to restart to apply the imported settings." = "Чтобы применить импортированные настройки, приложение нужно перезапустить.";
@@ -347,6 +356,7 @@
 "Window previews" = "Превью окон";
 "Window Title" = "Заголовок окна";
 "Window title contains" = "Заголовок окна содержит";
+"Window title does not contain" = "Заголовок окна не содержит";
 "Windows under the cursor" = "Окна под курсором";
 "Windows will show as app icons" = "Окна будут показаны как значки приложений";
 "With Pro" = "С Pro";
@@ -361,3 +371,16 @@
 "Your feedback will be submitted as a public GitHub issue." = "Ваш отзыв будет отправлен как публичный issue на GitHub.";
 "Your Pro trial starts when AltTab is ready" = "Пробный период Pro начнётся, когда AltTab будет готов к работе";
 "Your settings reset every time AltTab restarts." = "Ваши настройки сбрасываются при каждом перезапуске AltTab.";
+
+/* Startup recovery */
+"AltTab couldn’t start." = "Не удалось запустить AltTab.";
+
+/* Startup recovery */
+"AltTab couldn’t access the keyboard or mouse. You can try again or quit AltTab." = "AltTab не удалось получить доступ к клавиатуре или мыши. Вы можете повторить попытку или выйти из AltTab.";
+
+/* Startup recovery */
+"Try again" = "Повторить попытку";
+"AltTab Pro is still here" = "AltTab Pro по-прежнему доступен";
+"Not now" = "Не сейчас";
+"Search, extra shortcuts and App Icons are a one-time purchase away." = "Поиск, дополнительные сочетания клавиш и значки приложений доступны после разовой покупки.";
+"You've used AltTab %@ times over the last %d months." = "За последние %2$d мес. вы использовали AltTab %1$@ раз.";

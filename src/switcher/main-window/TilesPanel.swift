@@ -1,6 +1,6 @@
 import Cocoa
 
-class TilesPanel: NSPanel {
+class TilesPanel: NSPanel, SwitcherAuxiliarySurface {
     override var canBecomeKey: Bool { true }
     override func accessibilityChildren() -> [Any]? {
         let children = super.accessibilityChildren() ?? []
@@ -52,7 +52,7 @@ class TilesPanel: NSPanel {
         caTransaction {
             TilesView.updateItemsAndLayout(preservedScrollOrigin)
             guard SwitcherSession.isActive else { return }
-            setContentSize(TilesView.contentView.frame.size)
+            setContentSizeIfNeeded(TilesView.contentView.frame.size)
             guard SwitcherSession.isActive else { return }
             repositionOrFreeze()
         }
@@ -74,7 +74,8 @@ class TilesPanel: NSPanel {
             highWaterHeight = size.height
             frozenTopCenter = NSPoint(x: frame.midX, y: frame.maxY)
         } else if let topCenter = frozenTopCenter {
-            setFrameOrigin(NSPoint(x: topCenter.x - size.width * 0.5, y: topCenter.y - size.height))
+            let origin = NSPoint(x: topCenter.x - size.width * 0.5, y: topCenter.y - size.height)
+            setFrameOriginIfNeeded(origin)
         }
     }
 
@@ -171,7 +172,10 @@ class TilesPanel: NSPanel {
         }
         ContextMenuEvents.toggle(true)
         CursorEvents.toggle(true)
-        DispatchQueue.main.async { TilesView.scrollView.flashScrollers() }
+        DispatchQueue.main.async { [weak session = SwitcherSession.current] in
+            guard let session, SwitcherSession.current === session, session.gridIsPresented else { return }
+            TilesView.scrollView.flashScrollers()
+        }
         SearchDiscoveryHint.shared.switcherShown()
     }
 
@@ -221,32 +225,30 @@ extension TilesPanel: NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
         // other windows can steal key focus from alt-tab; we make sure that if it's active, if keeps key focus
         // dispatching to the main queue is necessary to introduce a delay in scheduling the makeKey; otherwise it is ignored
-        DispatchQueue.main.async {
-            if SwitcherSession.isActive {
-                TilesPanel.shared.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak session = SwitcherSession.current] in
+            if let current = SwitcherSession.current {
+                guard session === current, current.gridIsPresented else { return }
+                if !self.isKeyWindow { self.makeKeyAndOrderFront(nil) }
+            } else {
+                MainMenu.toggle(true)
             }
-            MainMenu.toggle(true)
         }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         // we toggle the mainMenu off when showing the main window
         // this avoids command+q from quitting AltTab itself, or command+p from printing
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak session = SwitcherSession.current] in
+            guard let session, SwitcherSession.current === session, self.isKeyWindow else { return }
+            if session.pendingPreviewId != nil { WindowThumbnails.previewSelectedIfNeeded() }
             MainMenu.toggle(false)
             if TilesView.isSearchEditing {
                 MainMenu.toggleEditMenu(true)
             }
         }
-        // Refresh the window model once the main run loop next goes idle after showing — i.e. after AppKit has
-        // finished ALL the show's main-thread work for this frame. A one-shot kCFRunLoopBeforeWaiting observer
-        // fires only when the loop is about to sleep, so it provably can't preempt the render, yet still runs
-        // ASAP with no timer guess. (Replaces a 0.25s timer, then a CATransaction-commit hook that fired mid
-        // -render and let the reconcile's re-layout race the first frame.)
-        let refreshObserver = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, 0) { observer, _ in
-            if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
-            // The show is its own reason to re-read the world, and it does not wait out any quiet period:
-            // a correction that lands after the user has already chosen is worth nothing.
+        // A before-waiting observer with order zero can launch SkyLight reads before CoreAnimation
+        // flushes. Those reads share its connection lock even on a background queue.
+        let refreshObserver = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, CFIndex.max) { _, _ in
             Applications.manuallyRefreshAllWindows()
         }
         CFRunLoopAddObserver(CFRunLoopGetMain(), refreshObserver, .commonModes)

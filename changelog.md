@@ -1,3 +1,96 @@
+# [11.12.0](https://github.com/lwouis/alt-tab-macos/compare/v11.11.0...v11.12.0) (2026-12-15)
+
+
+### Bug Fixes
+
+* align Get Pro with other menu commands on macOS 26 and later ([6d688bd](https://github.com/lwouis/alt-tab-macos/commit/6d688bd))
+* avoid a delayed first repeat when holding Tab on a busy Mac ([7851199](https://github.com/lwouis/alt-tab-macos/commit/7851199))
+* avoid an occasional blank preview when opening the switcher ([9337b7b](https://github.com/lwouis/alt-tab-macos/commit/9337b7b))
+* avoid missing a quick Tab press as the switcher closes ([65a3c19](https://github.com/lwouis/alt-tab-macos/commit/65a3c19))
+* avoid showing a delayed welcome alongside the trial badge ([69e3e96](https://github.com/lwouis/alt-tab-macos/commit/69e3e96))
+* avoid stepping back when holding Shift to open AltTab ([af9a83c](https://github.com/lwouis/alt-tab-macos/commit/af9a83c))
+* dismiss the Pro reminder with Escape, an outside click or Settings ([9d0e087](https://github.com/lwouis/alt-tab-macos/commit/9d0e087))
+* finish switching when macOS misses key releases ([fa962ee](https://github.com/lwouis/alt-tab-macos/commit/fa962ee))
+* follow window changes in apps open during permission setup ([e73a0f0](https://github.com/lwouis/alt-tab-macos/commit/e73a0f0))
+* group Terminal windows of different sizes after Merge All Windows ([feded6e](https://github.com/lwouis/alt-tab-macos/commit/feded6e))
+* keep active app filters in sync when switching apps quickly ([ac315b9](https://github.com/lwouis/alt-tab-macos/commit/ac315b9))
+* keep both Finder windows listed when tabs share a name ([71fa41f](https://github.com/lwouis/alt-tab-macos/commit/71fa41f))
+* keep cycling when reopening AltTab right after Escape ([#6210](https://github.com/lwouis/alt-tab-macos/issues/6210)) ([9bb6302](https://github.com/lwouis/alt-tab-macos/commit/9bb6302))
+* keep dragging files between windows of one app (closes [#6214](https://github.com/lwouis/alt-tab-macos/issues/6214)) ([7f38c1e](https://github.com/lwouis/alt-tab-macos/commit/7f38c1e))
+* keep same-sized windows separate when leaving full screen ([629f23d](https://github.com/lwouis/alt-tab-macos/commit/629f23d))
+* keep tabs grouped when moving the selected tab to a new window ([3e18cb4](https://github.com/lwouis/alt-tab-macos/commit/3e18cb4))
+* keep the focused window first when apps open during a Space switch ([316a685](https://github.com/lwouis/alt-tab-macos/commit/316a685))
+* keep the full-screen icon in sync when focus changes mid-switch ([0d4fb79](https://github.com/lwouis/alt-tab-macos/commit/0d4fb79))
+* keep the trial-end message available if its window fails to open ([25ffad3](https://github.com/lwouis/alt-tab-macos/commit/25ffad3))
+* keep tracking other windows when one app denies access ([317bd82](https://github.com/lwouis/alt-tab-macos/commit/317bd82))
+* list windows opened while leaving full screen or switching desktops ([d666021](https://github.com/lwouis/alt-tab-macos/commit/d666021))
+* return to the right window when switching back quickly ([78dff30](https://github.com/lwouis/alt-tab-macos/commit/78dff30))
+* show all conflicts before changing a shortcut ([#5924](https://github.com/lwouis/alt-tab-macos/issues/5924)) ([4a01f60](https://github.com/lwouis/alt-tab-macos/commit/4a01f60))
+* show Finder windows and tabs on a quick first switch after launch ([a96aca2](https://github.com/lwouis/alt-tab-macos/commit/a96aca2))
+* show the chosen style at trial end even if usage counts are late ([fa44097](https://github.com/lwouis/alt-tab-macos/commit/fa44097))
+* update window order after clicking a busy app on macOS 27.3 ([555c0e0](https://github.com/lwouis/alt-tab-macos/commit/555c0e0))
+
+
+### Features
+
+* guide permission setup in System Settings on macOS 27.3 and later ([b518f39](https://github.com/lwouis/alt-tab-macos/commit/b518f39))
+* make the filled rabbit the default menu bar icon ([1522ca2](https://github.com/lwouis/alt-tab-macos/commit/1522ca2))
+
+
+### Performance Improvements
+
+* let the switcher appear before refreshing thumbnails ([2dc1dda](https://github.com/lwouis/alt-tab-macos/commit/2dc1dda))
+* speed up window search as you type ([ae12a5e](https://github.com/lwouis/alt-tab-macos/commit/ae12a5e))
+
+# [11.11.0](https://github.com/lwouis/alt-tab-macos/compare/v11.10.2...v11.11.0) (2026-12-03)
+
+
+### Bug Fixes
+
+* close the selected window or quit its app after a quick release ([cbc77fc](https://github.com/lwouis/alt-tab-macos/commit/cbc77fc))
+* count rapid Tab presses together while the Mac is busy ([246d2ed](https://github.com/lwouis/alt-tab-macos/commit/246d2ed))
+* find Finder tabs with shared titles after restarting AltTab ([4e11cc7](https://github.com/lwouis/alt-tab-macos/commit/4e11cc7))
+* include AltTab Settings and About in the window switcher ([63ec865](https://github.com/lwouis/alt-tab-macos/commit/63ec865))
+* keep app icons in recent order after a full-screen preview ([64ace4f](https://github.com/lwouis/alt-tab-macos/commit/64ace4f)), closes [#6197](https://github.com/lwouis/alt-tab-macos/issues/6197)
+* keep long titles inside the switcher when icon rows change ([ef1472d](https://github.com/lwouis/alt-tab-macos/commit/ef1472d))
+* keep newly opened Finder tabs with their own window ([434d53f](https://github.com/lwouis/alt-tab-macos/commit/434d53f))
+* keep the selected window when other windows change ([dcedfab](https://github.com/lwouis/alt-tab-macos/commit/dcedfab))
+* keep window buttons under the pointer on busy thumbnail grids ([8484b3a](https://github.com/lwouis/alt-tab-macos/commit/8484b3a))
+* refresh the right thumbnail after filtering windows ([b4e2ad5](https://github.com/lwouis/alt-tab-macos/commit/b4e2ad5))
+* remove the search hint toggle from settings ([90507d8](https://github.com/lwouis/alt-tab-macos/commit/90507d8))
+* return to the right window after a quick Mission Control switch ([2b7c765](https://github.com/lwouis/alt-tab-macos/commit/2b7c765)), closes [#6205](https://github.com/lwouis/alt-tab-macos/issues/6205)
+* show the right update message on Intel Macs ([fd1031a](https://github.com/lwouis/alt-tab-macos/commit/fd1031a)), closes [#6184](https://github.com/lwouis/alt-tab-macos/issues/6184)
+* switch back correctly when an app focuses a different window ([954070c](https://github.com/lwouis/alt-tab-macos/commit/954070c))
+
+
+### Features
+
+* show only windows whose titles match keywords for a chosen app ([96c8369](https://github.com/lwouis/alt-tab-macos/commit/96c8369))
+
+
+### Performance Improvements
+
+* honor the display delay when the Mac handles a shortcut late ([aed9514](https://github.com/lwouis/alt-tab-macos/commit/aed9514))
+* show large window grids sooner ([32c2660](https://github.com/lwouis/alt-tab-macos/commit/32c2660))
+* use less CPU at startup and when finding new windows ([cfd6d32](https://github.com/lwouis/alt-tab-macos/commit/cfd6d32))
+* use less CPU when laying out and reopening window grids ([a8c4334](https://github.com/lwouis/alt-tab-macos/commit/a8c4334))
+
+## [11.10.2](https://github.com/lwouis/alt-tab-macos/compare/v11.10.1...v11.10.2) (2026-11-16)
+
+
+### Bug Fixes
+
+* avoid a rare extra permission prompt after setup (closes [#6116](https://github.com/lwouis/alt-tab-macos/issues/6116)) ([b10e070](https://github.com/lwouis/alt-tab-macos/commit/b10e070))
+* avoid an occasional brief flicker on the first switch after launch ([95629a4](https://github.com/lwouis/alt-tab-macos/commit/95629a4))
+* avoid Apple menu interference when icon is hidden (closes [#6142](https://github.com/lwouis/alt-tab-macos/issues/6142)) ([8c28031](https://github.com/lwouis/alt-tab-macos/commit/8c28031))
+* avoid intermittent command-line failures during restarts ([5505c1e](https://github.com/lwouis/alt-tab-macos/commit/5505c1e))
+* preserve recent order for apps with no windows (closes [#6154](https://github.com/lwouis/alt-tab-macos/issues/6154)) ([48f5212](https://github.com/lwouis/alt-tab-macos/commit/48f5212))
+* prevent rare tab mix-ups across Spaces (closes [#6146](https://github.com/lwouis/alt-tab-macos/issues/6146)) ([eb73576](https://github.com/lwouis/alt-tab-macos/commit/eb73576))
+* recover the trial welcome message if its display is interrupted ([b3a693d](https://github.com/lwouis/alt-tab-macos/commit/b3a693d))
+* reduce CPU usage with certain animated popups (closes [#6147](https://github.com/lwouis/alt-tab-macos/issues/6147)) ([d310a85](https://github.com/lwouis/alt-tab-macos/commit/d310a85))
+* restore Minecraft mouse capture after switching (closes [#6148](https://github.com/lwouis/alt-tab-macos/issues/6148)) ([8cccde9](https://github.com/lwouis/alt-tab-macos/commit/8cccde9)), closes [#6150](https://github.com/lwouis/alt-tab-macos/issues/6150)
+* stop restart loops after rare keyboard or mouse access failures ([a6942d8](https://github.com/lwouis/alt-tab-macos/commit/a6942d8))
+
 ## [11.10.1](https://github.com/lwouis/alt-tab-macos/compare/v11.10.0...v11.10.1) (2026-10-23)
 
 

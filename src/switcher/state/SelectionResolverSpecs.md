@@ -18,14 +18,39 @@
 `SelectionResolver` decides **which tile is highlighted** while the switcher is open. Every time the
 window list changes (a window opens/closes, an app steals focus, a search query filters the list), the
 switcher calls `SelectionResolver.decide(_:)` with a snapshot of the current state and gets back a
-`SelectionDecision` enum; the wrapper (`Windows`) turns that into highlight redraws, scroll-to-visible,
-target bookkeeping, and the preview. Pure data in, `Equatable` decision out — no globals, no AppKit.
+`SelectionDecision` enum; the wrapper (`Windows`) commits that decision to the current session. Presentation then reads the
+latest target and updates the highlight, scroll position and preview. Pure data in, `Equatable` decision out — no globals, no AppKit.
 
 ### The core idea: a stable "target"
 
 Once the user moves the highlight, the selected window's id is remembered as the **target**. On every
 refresh the resolver tries to keep the highlight on that same window even as the list reorders — this is
 the #5665 fix (before it, a background app finishing launch could yank the highlight away mid-pick).
+
+### A quick switch before the new app identifies its window
+
+When macOS reports that another app took focus through Mission Control or AltTab, the window we just
+left is already known. If it still heads the visible list, it is the return target until the new app
+identifies its window. A focus request alone leaves the default pick in place, so a refused switch
+can be retried. `testQuickReturnFollowsTheObservedChangeOfApplication` covers both routes.
+
+The read can finish before the list changes. For at most one second, keep the exact departure window
+as a fallback while it still heads the list and the requested app is in front. A newer request,
+a different app or a replacement window cancels this fallback. It never writes the window order.
+`testQuickReturnWhenActivationPrecedesTheNewWindowOrder` covers this interval.
+
+Two complete shortcuts can already be waiting when macOS lets the first one run (F-01).
+If the second physical press predates the first focus request, it cannot be a retry of a
+refusal. While the request is still unanswered and both the request and press are less than
+a second old, select the exact departure window if it still leads the list and its app remains
+in front. A missing timestamp, an intervening app, or a reply without activation leaves the
+ordinary selection intact. `testTwoSwitchesQueuedBeforeTheFirstFocusRequestAlternate` covers
+these cases. This selection never promotes a window.
+
+The first summon can also be the first observation that Mission Control closed. Apply the settled
+selection before sorting the windows. Two quick switches then lead back to the original window and
+back to the one chosen in the overview, even if the app reported that choice before it activated.
+`testTwoQuickSwitchesAfterAnOverviewPickReportedBeforeActivation` exercises both destinations.
 
 ### Actions before a deferred repaint
 
@@ -246,3 +271,18 @@ tab-switch interval where attention still names the outgoing background tab.
   intent before changing the selected index, so an immediate model refresh follows the chosen window.
 - **testDefaultDoesNotTrailAWindowThatSlidDownTheList** — the captured failure: the default locked onto a
   window that then slid down the list, dragging the highlight to a nonsense slot.
+
+## Selection while presentation is pending
+
+Navigation commits its window identity to the session before requesting presentation. The next Tab
+starts from that identity in the current list, even when removing another window shifted its index.
+Release uses the same identity throughout the display delay. Vertical navigation uses the last complete
+grid's destination bounds. Before the first grid exists, up and down follow cycling order.
+
+Keyboard movement can scroll the chosen tile into view. Hovering can change the highlight with selection
+fixed, according to the hover preference. A catalogue refresh reanchors a pending scroll to the same
+destination. The renderer applies the scroll, highlight, label and tile responder only to a currently
+bound view. Editing a search keeps the caret in the field.
+
+Unit cases live in `CoalescedWorkTests`. The two VM scenarios F-13 and F-14 verify the actual focus
+after a removal and another Tab, and after rapidly reopening during a pending redraw.

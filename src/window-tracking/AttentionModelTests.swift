@@ -23,8 +23,7 @@ final class AttentionModelTests: XCTestCase {
         AttentionModel.reduce(&state, .named(namer, observed: target, representative: target, seq(sequence)))
     }
 
-    /// The two levels are separate: an app answering about itself records a fact, and only activating that app
-    /// makes the fact visible.
+    /// An answer from before activation remains available as history.
     func testAnswerFromABackgroundAppRecordsAFactAndMovesNothing() {
         var state = state()
         _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
@@ -32,6 +31,8 @@ final class AttentionModelTests: XCTestCase {
         XCTAssertEqual(name(&state, .app, wid(p2, 7), 3), .recorded(wid(p2, 7)))
         XCTAssertEqual(state.visibleFront, wid(p1, 1))
         XCTAssertEqual(AttentionModel.reduce(&state, .frontProcessChanged(p2)), .front(wid(p2, 7)))
+        XCTAssertEqual(state.currentUserContext, .window(wid(p2, 7)))
+        XCTAssertEqual(state.lastAttendedWindow(p2.pid), wid(p2, 7))
     }
 
     /// R6: an activation naming no window is the one hole nothing else fills, so it asks for one read.
@@ -42,11 +43,17 @@ final class AttentionModelTests: XCTestCase {
         XCTAssertEqual(state.currentUserContext, .application(p1))
     }
 
-    /// ...and an activation that already has an answer asks for nothing.
-    func testActivationWithAFactMovesTheFrontWithoutReading() {
+    func testMissionControlSelectionMovesOnlyTheWindowPicked() {
         var state = state()
-        name(&state, .app, wid(p1, 1), 2)
-        XCTAssertEqual(AttentionModel.reduce(&state, .frontProcessChanged(p1)), .front(wid(p1, 1)))
+        let otherTerminal = wid(p2, 8), finder = wid(p1, 1), selected = wid(p2, 7)
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p2))
+        XCTAssertEqual(name(&state, .app, otherTerminal, 1), .front(otherTerminal))
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
+        XCTAssertEqual(name(&state, .app, finder, 2), .front(finder))
+        XCTAssertEqual(AttentionModel.reduce(&state, .frontProcessChanged(p2, verifyWindow: true)), .readFocusedWindow(p2))
+        XCTAssertEqual(state.currentUserContext, .application(p2))
+        XCTAssertEqual(name(&state, .app, selected, 4), .front(selected))
+        XCTAssertEqual(name(&state, .activationRead, otherTerminal, 3), .ignored(.staleSequence))
     }
 
     /// A lifecycle edge invalidates a cached answer instead of letting a later activation resurrect a wid
@@ -60,30 +67,14 @@ final class AttentionModelTests: XCTestCase {
         XCTAssertEqual(AttentionModel.reduce(&state, .frontProcessChanged(p1)), .readFocusedWindow(p1))
     }
 
-    /// The click names the app and the window in the same breath, 11 ms before NSWorkspace says anything.
-    func testClickCarriesBothLevels() {
-        var state = state()
-        _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
-        XCTAssertEqual(name(&state, .click, wid(p2, 7), 2), .front(wid(p2, 7)))
-        XCTAssertEqual(state.frontProcess, p2)
-        XCTAssertEqual(state.currentUserContext, .window(wid(p2, 7)))
-    }
-
     /// R2: the app talks about itself only. A late answer from the app the user left cannot take the front.
     func testAnAppAnswerNeverChangesWhichAppIsInFront() {
         var state = state()
-        name(&state, .click, wid(p2, 7), 2)
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p2))
+        name(&state, .app, wid(p2, 7), 2)
         XCTAssertEqual(name(&state, .app, wid(p1, 1), 3), .recorded(wid(p1, 1)))
         XCTAssertEqual(state.frontProcess, p2)
         XCTAssertEqual(state.visibleFront, wid(p2, 7))
-    }
-
-    /// R4 needs no rule of its own: the click is a prediction, the app's answer is the outcome, and the
-    /// outcome arrives later.
-    func testTheAppCorrectsTheClickBecauseItArrivesLater() {
-        var state = state()
-        XCTAssertEqual(name(&state, .click, wid(p1, 1), 2), .front(wid(p1, 1)))
-        XCTAssertEqual(name(&state, .app, wid(p1, 3), 3), .front(wid(p1, 3)))
     }
 
     /// R1 has teeth for exactly one source: the bounded read is issued at the activation and lands after
@@ -109,7 +100,8 @@ final class AttentionModelTests: XCTestCase {
         name(&state, .app, wid(p1, 1), 2)
         _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
         XCTAssertEqual(AttentionModel.reduce(&state, .focusedWindowUnknown(p1)), .none)
-        XCTAssertEqual(state.visibleFront, wid(p1, 1))
+        XCTAssertEqual(state.currentUserContext, .window(wid(p1, 1)))
+        XCTAssertEqual(state.lastAttendedWindow(p1.pid), wid(p1, 1))
     }
 
     /// The front app that has never answered reads as nil, and nil is "nobody has said". A consumer writing
@@ -154,7 +146,8 @@ final class AttentionModelTests: XCTestCase {
     /// A reused pid is a new identity, and it inherits nothing.
     func testARelaunchedPidForgetsThePreviousGenerationsFact() {
         var state = state()
-        name(&state, .click, wid(p1, 1), 2)
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
+        name(&state, .app, wid(p1, 1), 2)
         _ = AttentionModel.reduce(&state, .processStarted(p1Relaunched))
         XCTAssertNil(state.focusedWindow[p1])
         XCTAssertNil(state.frontProcess)
@@ -164,7 +157,8 @@ final class AttentionModelTests: XCTestCase {
     /// An exit releases the front rather than handing it to a neighbour: macOS will say who is next.
     func testProcessExitForgetsItsFactAndReleasesTheFront() {
         var state = state()
-        name(&state, .click, wid(p1, 1), 2)
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
+        name(&state, .app, wid(p1, 1), 2)
         name(&state, .app, wid(p2, 7), 3)
         XCTAssertEqual(AttentionModel.reduce(&state, .processExited(p1)), .none)
         XCTAssertNil(state.frontProcess)
@@ -176,7 +170,8 @@ final class AttentionModelTests: XCTestCase {
     func testLastAttendedWindowIsPerLiveApplication() {
         var state = state()
         name(&state, .app, wid(p1, 1), 2)
-        name(&state, .click, wid(p2, 7), 3)
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p2))
+        name(&state, .app, wid(p2, 7), 3)
         XCTAssertEqual(state.lastAttendedWindow(p1.pid), wid(p1, 1))
         XCTAssertEqual(state.lastAttendedWindow(p2.pid), wid(p2, 7))
         XCTAssertNil(state.lastAttendedWindow(999))
@@ -198,7 +193,8 @@ final class AttentionModelTests: XCTestCase {
     /// Naming the window that already holds the front is a fact, not a move.
     func testNamingTheWindowThatAlreadyHoldsTheFrontMovesNothing() {
         var state = state()
-        name(&state, .click, wid(p1, 1), 2)
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
+        name(&state, .app, wid(p1, 1), 2)
         XCTAssertEqual(name(&state, .app, wid(p1, 1), 3), .recorded(wid(p1, 1)))
     }
 
@@ -223,8 +219,7 @@ final class AttentionModelTests: XCTestCase {
         var state = state()
         _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
         XCTAssertEqual(name(&state, .app, wid(p1, 8), 2), .front(wid(p1, 8)))
-        XCTAssertEqual(name(&state, .click, wid(p1, 9), 3), .front(wid(p1, 9)))
-        XCTAssertEqual(name(&state, .app, wid(p1, 9), 4), .recorded(wid(p1, 9)))
+        XCTAssertEqual(name(&state, .app, wid(p1, 9), 4), .front(wid(p1, 9)))
         XCTAssertEqual(state.visibleFront, wid(p1, 9))
     }
 
@@ -236,7 +231,7 @@ final class AttentionModelTests: XCTestCase {
         name(&state, .app, wid(p2, 8), 2)
         name(&state, .app, wid(p1, 1), 3)
         _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
-        XCTAssertEqual(AttentionModel.reduce(&state, .frontProcessChangedAwaitingAnswer(p2)), .none)
+        XCTAssertEqual(AttentionModel.reduce(&state, .frontProcessChanged(p2, answerPending: true)), .none)
         XCTAssertEqual(state.frontProcess, p2)
         XCTAssertEqual(name(&state, .app, wid(p2, 7), 4), .front(wid(p2, 7)))
     }
@@ -248,7 +243,7 @@ final class AttentionModelTests: XCTestCase {
         name(&state, .app, wid(p2, 8), 2)
         name(&state, .app, wid(p1, 1), 3)
         _ = AttentionModel.reduce(&state, .frontProcessChanged(p1))
-        _ = AttentionModel.reduce(&state, .frontProcessChangedAwaitingAnswer(p2))
+        _ = AttentionModel.reduce(&state, .frontProcessChanged(p2, answerPending: true))
         XCTAssertEqual(name(&state, .app, wid(p2, 8), 4), .front(wid(p2, 8)))
         // and the debt is settled: the next repeat of that answer is an ordinary fact again
         XCTAssertEqual(name(&state, .app, wid(p2, 8), 5), .recorded(wid(p2, 8)))

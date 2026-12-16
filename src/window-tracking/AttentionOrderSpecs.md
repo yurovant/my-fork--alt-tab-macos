@@ -12,9 +12,9 @@ lets AltTab's own request back in through some other surface.
     NSWorkspace activation ─┐
     kAXFocusedWindow reads ─┴─→ TrackedWindowStateBridge.dispatch ─→ AttentionEngine.dispatched ─┐
                                                                                                  │
-    the app's AXObserver ─→ AxObserverRegistry ─→ AttentionEngine.axSemanticFocus (60ms settle) ─┤
+    the app's AXObserver ─→ AxObserverRegistry ─→ AttentionEngine.axSemanticFocus ───────────────┤
                                                                                                  │
-    the click (type 13) ──→ WindowAttentionEvents ─→ AttentionEngine.directedAttention ──────────┤
+    the click (type 13) ──→ WindowAttentionEvents ─→ AttentionEngine.activationClick ────────────┤
                                                                                                  ▼
                                              AttentionDriver.translate ─→ AttentionModel.reduce
                                                                                                  │
@@ -36,8 +36,11 @@ one-window-per-app representation consume this statement. Unknown is never inter
 
 ## Who may write the order
 
-- **an attention decision** — a click naming its target, or an app answering which of its windows it
+- **an attention decision** — an app answering which of its windows it
   considers focused (including Cmd+`). The only source that may claim the user moved.
+- An external activation can identify the app before Mission Control identifies the selected window.
+  When the overview or Space membership calls the stored window into question, the order waits for a
+  window named during that visit. Only that window moves ahead of the one just left (#6205).
 - **not AltTab's own switch.** Picking a tile asks the OS to focus a window; the order moves when the OS
   reports that it did (the activation, then the app's answer or the read made after the focus operation).
   A focus that did not take would otherwise leave the order claiming a window the user never reached, and
@@ -49,9 +52,13 @@ one-window-per-app representation consume this statement. Unknown is never inter
   boundary below rather than an exception to it.
 - **a structural repair** — the front window closed and something has to take its place, or a tab group
   changed which member it draws. Not a claim about the user at all.
+- **a windowless app activation** — the confirmed front process names the app entry directly. This
+  applies only when a placeholder exists and no non-phantom window remains; it cannot guess a real window.
 
-Nothing else. `WindowEventReducer.applyFocusAndBump` is the only function that writes `focusedAt`, and it
-takes an `AttentionWriteSource` naming which of the two entitled it. In particular the WindowServer's order
+For real-window attention, `WindowEventReducer.applyFocusAndBump` writes `focusedAt` and takes an
+`AttentionWriteSource` naming which source entitled it. A windowless entry inherits its last window's
+focus time and relative rank when created, and `noteWindowlessFocus` records confirmed app activations.
+Closing a background window cannot promote its app ahead of a newer focus. In particular the WindowServer's order
 and focus family (808/815/816) cannot move the order: measured across twelve scenarios, it never names a
 window accessibility had not already named, it always names it later, and on an activation it fires once per
 on-Space window, which is a set rather than an answer.
@@ -87,22 +94,21 @@ worse-looking but safer answer than guessing from z-order, and it is the central
 A window that never took keys has no attention record at all, so it sorts behind every window with confirmed
 focus history.
 
-The type-13 channel makes a cross-app click trackable even when the target app is wedged, including when the
-window beat ordinary discovery. There is no equivalent signal for an in-app click inside an already-front,
-wedged app: the measurements produced no type-13, AX, WindowServer, or workspace event. That case is
-unobservable and cannot be made resilient by another arbitration rule. A programmatic activation of a
-wedged app likewise names only its process; the model preserves its last confirmed per-app window.
+A type-13 activation click calls the cached answer into question. If the activated app has
+no window answer 250 ms after the click, a single off-main WindowServer snapshot checks the first
+normal on-screen window of that process. Only a match with the clicked window can temporarily
+put it first in the switcher. Changing apps, closing that window or receiving a focus answer
+ends this display order. No focus timestamp, tab selection or application focus is written.
+The CLI exposes the switcher rank as `lastFocusOrder` and the stored rank as `confirmedFocusOrder`
+in QA snapshots. CF-13 checks the drawn tile and the unchanged focus timestamp.
 
 ## Timing bounds
 
-`AttentionSettlePolicy.settle` (60ms) collapses an app's burst of answers to its last one — an app raising
-all its windows answers once per window, each answer true, and the run ends where it started (#5974). It is
-the only arbitration delay in the attention path. The AX answer's process generation and ingress sequence
-are captured before that delay; the timer changes commit time, never evidence order. Thus an exact click
-arriving while AX settles remains newer when the timer fires. Widening the settle is not free: it delays
-every genuine switch by the same amount, against a measured floor of 219ms for the fastest human action ever captured.
-Raises spaced wider than the settle commit separately and #5974's shape returns; the live runs watch that limit
-in amber rather than asserting it away.
+`AttentionSettlePolicy` collapses an app's burst of answers to its last one. An app raising all its windows
+answers once per window and ends where it started (#5974). An app redirecting focus may end on a different
+window (WL-04). Recent user input selects the short quiet interval, and an app acting on its own gets
+longer to finish. The policy's [timing rules and examples](AttentionSettlePolicySpecs.md) give the bounds.
+An AX answer retains its original sequence while it settles. A newer answer can supersede it.
 
-The factless-activation read has a separate 250ms messaging timeout. It is a blocking-IPC safety bound, not
-an arbitration delay: it runs off-main and only when the model has no per-process fact.
+The activation read has a separate 250ms messaging timeout. It is a blocking-IPC safety bound, not
+an arbitration delay: it runs off-main and only when the current activation lacks a confirmed window and a verification read.

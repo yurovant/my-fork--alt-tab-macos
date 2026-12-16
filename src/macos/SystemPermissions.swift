@@ -6,12 +6,13 @@ import ScreenCaptureKit.SCShareableContent
 // There is no public API to observe permission changes. tccd posts the Darwin notification `com.apple.tcc.access.changed` right
 // after each write to its database, for any app and service, in both directions (measured on macOS 27: ~30ms after the toggle;
 // zero spontaneous posts while idle). `sandboxd` subscribes to it in its launchd plist, in copies from 2020 already. We re-read both
-// permissions on each post, coalesced while a check waits to start. A timed-out read gets three bounded retries; resolved checks do no background work.
+// permissions on each post, coalesced while a check waits to start. A timeout gets three bounded retries. A running app confirms loss of control before restarting.
 // We don't listen to the distributed `com.apple.accessibility.api`: System Settings posts it before tccd writes, see `AccessibilityPermission`.
 class SystemPermissions {
     static var preStartupPermissionsPassed = false
     private static var notifyToken = NOTIFY_TOKEN_INVALID
     private static var permissionRetry = PermissionCheckRetry()
+    private static var revocation = AccessibilityRevocation()
     private static let pendingCheckLock = NSLock()
     private static var checkIsPending = false
 
@@ -48,15 +49,21 @@ class SystemPermissions {
     }
 
     private static func checkPermissions() {
-        AccessibilityPermission.update()
+        let control = AccessibilityPermission.update()
+        let checkedAt = ProcessInfo.processInfo.systemUptime
         let recording = ScreenRecordingPermission.update()
-        retryUnknownPermissionCheck(recording == nil)
+        var retry = permissionRetry.nextDelay(unknown: control == nil || recording == nil)
         Logger.debug { "accessibility:\(AccessibilityPermission.status) screenRecording:\(ScreenRecordingPermission.status)" }
         if !preStartupPermissionsPassed {
             checkPermissionsPreStartup()
         } else {
-            checkPermissionsPostStartup()
+            switch revocation.review(control, now: checkedAt) {
+            case .none: break
+            case .verify(let delay): retry = delay
+            case .restart: restartAfterRevocation()
+            }
         }
+        if let retry { schedulePermissionCheck(after: retry) }
         DispatchQueue.main.async {
             Menubar.refreshPermissionCallout()
             if PermissionsWindow.shared != nil {
@@ -65,8 +72,7 @@ class SystemPermissions {
         }
     }
 
-    private static func retryUnknownPermissionCheck(_ unknown: Bool) {
-        guard let delay = permissionRetry.nextDelay(unknown: unknown) else { return }
+    private static func schedulePermissionCheck(after delay: TimeInterval) {
         let generation = permissionRetry.generation
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             BackgroundWork.permissionsCheckQueue.addOperation {
@@ -77,28 +83,25 @@ class SystemPermissions {
     }
 
     private static func checkPermissionsPreStartup() {
-        if PermissionFlow.isComplete(accessibility: AccessibilityPermission.status, screenRecording: ScreenRecordingPermission.status) {
-            DispatchQueue.main.async {
-                guard !preStartupPermissionsPassed else { return }
-                guard PermissionFlow.isComplete(accessibility: AccessibilityPermission.status, screenRecording: ScreenRecordingPermission.status) else {
-                    checkPermissionsSoon()
-                    return
-                }
+        PermissionStartup(
+            isComplete: { PermissionFlow.isComplete(accessibility: AccessibilityPermission.status, screenRecording: ScreenRecordingPermission.status) },
+            hasStarted: { preStartupPermissionsPassed },
+            enqueue: { DispatchQueue.main.async(execute: $0) },
+            start: {
                 preStartupPermissionsPassed = true
                 PermissionsWindow.shared?.close()
                 App.continueAppLaunchAfterPermissionsAreGranted()
-            }
-        } else {
-            DispatchQueue.main.async {
-                App.showPermissionsWindow()
-            }
-        }
+            },
+            showWindow: { App.showPermissionsWindow() },
+            checkAgain: { checkPermissionsSoon() }
+        ).check()
     }
 
-    private static func checkPermissionsPostStartup() {
-        if AccessibilityPermission.status == .notGranted {
-            Logger.error { "Accessibility permission revoked while AltTab was running; restarting" }
-            DispatchQueue.main.async { App.restart() }
+    private static func restartAfterRevocation() {
+        DispatchQueue.main.async {
+            guard AccessibilityPermission.status == .notGranted else { return }
+            Logger.error { "Accessibility permission revoked while AltTab was running" }
+            StartupRecovery.failed("accessibility revoked")
         }
     }
 
@@ -140,36 +143,96 @@ class SystemPermissions {
 }
 
 class AccessibilityPermission {
-    static var status = PermissionStatus.notGranted
+    enum Access: Int32 {
+        case ungranted = 20, partial, full
+
+        static let checkArgument = "--check-control-access"
+
+        // After a scoped grant or removal, AX can keep the previous answer in the running app.
+        // Query from a fresh instance of the same signed executable on permission changes.
+        static func readFresh() -> Self? {
+            guard let executable = Bundle.main.executableURL else { return nil }
+            let check = Process()
+            check.executableURL = executable
+            check.arguments = [checkArgument]
+            let completed = DispatchSemaphore(value: 0)
+            check.terminationHandler = { _ in completed.signal() }
+            do { try check.run() } catch { return nil }
+            guard completed.wait(timeout: .now() + 3) == .success else {
+                if check.isRunning { check.terminate() }
+                return nil
+            }
+            guard check.terminationReason == .exit else { return nil }
+            return Self(rawValue: check.terminationStatus)
+        }
+    }
+
+    private static let lock = NSLock()
+    private static var access = Access.ungranted
+
+    private static var currentAccess: Access {
+        lock.lock()
+        defer { lock.unlock() }
+        return access
+    }
+
+    static var status: PermissionStatus { currentAccess == .full ? .granted : .notGranted }
+    static var hasPartialAccess: Bool { currentAccess == .partial }
 
     @discardableResult
-    static func update() -> PermissionStatus {
-        let previous = status
-        status = detect()
-        if previous == .notGranted, status == .granted, SystemPermissions.preStartupPermissionsPassed {
+    static func update() -> PermissionStatus? {
+        let detected = detect()
+        lock.lock()
+        let previous = access
+        // An inconclusive read uses the add guide while onboarding. Preserve a full grant
+        // through a failed read so a timeout cannot trigger permission-revoked recovery.
+        access = detected ?? (previous == .full ? .full : .ungranted)
+        lock.unlock()
+        guard let detected else { return nil }
+        if previous != .full, detected == .full, SystemPermissions.preStartupPermissionsPassed {
             AxObserverRegistry.shared.accessibilityPermissionRestored()
         }
         return status
     }
 
-    // `AXIsProcessTrusted` answers from an in-process cache, refreshed when the distributed `com.apple.accessibility.api`
-    // arrives. System Settings posts that notification before tccd writes the change, so the refresh can capture the old
-    // value, which then sticks until the next post (measured on macOS 27, in both directions). The private
-    // `TCCAccessCheckAuditToken` asks tccd each time (~10ms) and is already correct when `com.apple.tcc.access.changed`
-    // arrives. It's exported since at least macOS 10.11; we fall back to `AXIsProcessTrusted` if it's ever gone.
-    private static func detect() -> PermissionStatus {
+    private static func detect() -> Access? {
         #if DEBUG
-        if QaLifecycle.enabled { return QaLifecycle.permission(0) ? .granted : .notGranted }
+        if QaLifecycle.enabled { return QaLifecycle.controlAccess() }
         #endif
+        if #available(macOS 27.3, *) { return Access.readFresh() }
+        // On earlier releases AX can cache the permission before tccd finishes its write.
         if let tccAccessCheckAuditToken {
-            return tccAccessCheckAuditToken("kTCCServiceAccessibility" as CFString, ownAuditToken, nil) ? .granted : .notGranted
+            return tccAccessCheckAuditToken("kTCCServiceAccessibility" as CFString, ownAuditToken, nil) ? .full : .ungranted
         }
-        return AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeRetainedValue(): false] as CFDictionary) ? .granted : .notGranted
+        return AXIsProcessTrustedWithOptions(nil) ? .full : .ungranted
     }
+
+    @available(macOS 27.3, *)
+    static func checkControlAccess() -> Access {
+        guard let allApplicationsOptions else { return .ungranted }
+        if AXIsProcessTrustedWithOptions(allApplicationsOptions) { return .full }
+        // An untargeted check also succeeds for one app set to Ask First. An empty
+        // “No apps” entry and an absent entry both return false and use the add guide.
+        return AXIsProcessTrustedWithOptions(nil) ? .partial : .ungranted
+    }
+
+    // The deployment SDK predates these two public HIServices constants.
+    private static let allApplicationsOptions: CFDictionary? = {
+        guard let key = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "kAXTrustedCheckOptionTargetBundleIdentifier"),
+              let all = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "kAXTrustedCheckTargetAllApplications") else { return nil }
+        return [key.load(as: CFString.self): all.load(as: CFString.self)] as CFDictionary
+    }()
 
     /// The macOS prompt, whose "Open System Settings" button adds AltTab to the Accessibility list
     /// (switched off) and opens the pane on it.
     static func request() {
+        if #available(macOS 27.3, *) {
+            #if DEBUG
+            if QaLifecycle.enabled { QaLifecycle.recordPermissionRequest("kTCCServiceAccessibility", prompt: false); return }
+            #endif
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+            return
+        }
         SystemPermissions.promptOrOpenPane("kTCCServiceAccessibility", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeRetainedValue(): true] as CFDictionary)
         }

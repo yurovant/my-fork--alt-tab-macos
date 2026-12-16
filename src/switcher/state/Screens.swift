@@ -56,8 +56,10 @@ extension NSScreen {
     /// The identifier is hoisted out of the predicate: it does not vary per screen, and inside `first { }` it
     /// was a synchronous WindowServer round trip PER SCREEN, on the main thread, on the show path.
     static func withActiveMenubar() -> NSScreen? {
+        let screens = NSScreen.screens
+        guard screens.count > 1 else { return screens.first }
         let activeMenubarUuid = CGSCopyActiveMenuBarDisplayIdentifier(CGS_CONNECTION)
-        return NSScreen.screens.first { activeMenubarUuid == $0.cachedUuid() }
+        return screens.first { activeMenubarUuid == $0.cachedUuid() }
     }
 
     static func withMouse() -> NSScreen? {
@@ -110,11 +112,7 @@ extension NSScreen {
     }
 
     func repositionPanel(_ window: NSWindow) {
-        let screenFrame = visibleFrame
-        let panelFrame = window.frame
-        let x = screenFrame.minX + max(screenFrame.width - panelFrame.width, 0) * 0.5
-        let y = screenFrame.minY + max(screenFrame.height - panelFrame.height, 0) * 0.5
-        window.setFrameOrigin(NSPoint(x: x, y: y))
+        window.centerInVisibleFrame(visibleFrame)
     }
 }
 

@@ -39,7 +39,7 @@ class App: AppCenterApplication {
     static var sparkleDelegate: SparkleDelegate?
     static var updaterController: SPUStandardUpdaterController?
     private static var delayedDisplayWork: DispatchWorkItem?
-    private static let switcherUiRepaintCoalescer = RepaintCoalescer()
+    private static var awaitingActivation: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -64,6 +64,8 @@ class App: AppCenterApplication {
         // we use -n to open a new instance, to avoid calling applicationShouldHandleReopen
         // we use Bundle.main.bundlePath in case of multiple AltTab versions on the machine
         printStackTrace()
+        // A successor can register its command port before this process finishes terminating.
+        CliEvents.stop()
         var arguments = ["-n", Bundle.main.bundlePath]
         #if DEBUG
         if QaLifecycle.enabled { arguments += ["--args"] + QaLifecycle.restartArguments }
@@ -82,7 +84,10 @@ class App: AppCenterApplication {
     private static func beginHideUi(_ keepPreview: Bool, focusing window: Window? = nil) -> Bool {
         MainThreadStall.step()
         Logger.debug { "active:\(SwitcherSession.isActive)" }
-        guard SwitcherSession.current != nil else { return false } // already hidden
+        guard let session = SwitcherSession.current else { return false }
+        awaitingActivation?.cancel()
+        awaitingActivation = nil
+        session.repaints.cancel()
         DismissalInput.begin()
         SwitcherSession.current = nil
         // The badge read only runs while a session is open, so once this one closes its quiet period has no
@@ -102,14 +107,17 @@ class App: AppCenterApplication {
     }
 
     /// Reset session state now; AppKit cleanup waits until the panel has given the keyboard back.
-    private static func endHideUi() {
+    private static func endHideUi(didSwitchWindow: Bool = false) {
         MainThreadStall.step()
         UsageStats.resetSession()
         ContextMenuEvents.toggle(false)
         TrackpadEvents.reset()
-        ProTransitionManager.shared.onSwitcherDismissed()
+        ProTransitionManager.shared.onSwitcherDismissed(didSwitchWindow: didSwitchWindow)
         OnboardingPopover.switcherWasDismissed()
         TilesPanel.shared.whenOrderedOut(finishHideUi)
+        #if DEBUG
+        if didSwitchWindow { QaLifecycle.switcherDidConfirmSelection() }
+        #endif
     }
 
     private static func finishHideUi() {
@@ -117,7 +125,7 @@ class App: AppCenterApplication {
         // Two event-server round trips (`tapIsEnabled`, then `tapEnable`), measured at up to 8ms on
         // macOS 26.6.2. Behind the focus request rather than in front of it: the tap's callback passes Esc
         // through once `SwitcherSession.isActive` is false. The local monitor discards keys still sent here.
-        KeyboardEvents.updateEscapeAbsorptionTap() // session closed: stop tapping keyDown (#5766)
+        KeyboardEvents.updateEscapeAbsorptionTap()
         TilesView.endSearchSession()
         CursorEvents.toggle(false)
         Tooltips.hideAll()
@@ -134,6 +142,7 @@ class App: AppCenterApplication {
 
     static func focusTarget() {
         guard SwitcherSession.isActive else { return } // already hidden
+        if Preferences.mouseHoverEnabled { CursorEvents.applyPendingHover() }
         let selectedWindow = Windows.selectedWindow()
         #if DEBUG
         CliServer.recordSelectionCommit(selectedWindow?.cgWindowId)
@@ -172,16 +181,19 @@ class App: AppCenterApplication {
         showSecondaryWindow(FeedbackWindow.shared!)
     }
 
-    @objc static func showDebugWindow() {
-        initializeDebugWindowIfNeeded()
-        showSecondaryWindow(DebugWindow.shared!)
+    @objc static func showDebugLogsWindow() {
+        initializeDebugLogsWindowIfNeeded()
+        showSecondaryWindow(DebugLogsWindow.shared!)
     }
 
     @objc static func showSettingsWindow() {
-        guard Menubar.statusItem != nil else {
+        guard Menubar.isInitialized else {
             pendingShowSettingsWindow = true
             return
         }
+        // AppKit can run pending presentation work while building the first Settings window.
+        ProTransitionManager.shared.cancelPendingPrompts()
+        LateReminderPopover.shared.close()
         initializeSettingsWindowIfNeeded()
         showSecondaryWindow(SettingsWindow.shared!)
         if SettingsWindow.shared!.isVisible != true {
@@ -227,8 +239,8 @@ class App: AppCenterApplication {
         if FeedbackWindow.shared == nil { _ = FeedbackWindow() }
     }
 
-    private static func initializeDebugWindowIfNeeded() {
-        if DebugWindow.shared == nil { _ = DebugWindow() }
+    private static func initializeDebugLogsWindowIfNeeded() {
+        if DebugLogsWindow.shared == nil { _ = DebugLogsWindow() }
     }
 
     private static func initializePermissionsWindowIfNeeded() {
@@ -268,9 +280,6 @@ class App: AppCenterApplication {
         return true
     }
 
-    /// Mirrors the conditions under which `ProTransitionScheduler.computeNextFireDate()` returns
-    /// "now" for the Welcome prompt. Kept narrow on purpose: the other Day-X prompts are gated by
-    /// trial age and don't fire on the very first launch.
     private static func willShowDay1WelcomeOnAppLaunch() -> Bool {
         guard case .trial = LicenseManager.shared.state else { return false }
         return !ProTransitionManager.shared.hasSeenWelcome
@@ -318,13 +327,13 @@ class App: AppCenterApplication {
 
     static func cycleSelection(_ direction: Direction, allowWrap: Bool = true) {
         SwitcherSession.current?.searchDiscovery.lastNavigationAt = ProcessInfo.processInfo.systemUptime
-        (TilesView.scrollView?.documentView as? TilesDocumentView)?.cancelDraggingTimer()
-        CursorEvents.resetDeadzone()
         if direction == .up || direction == .down {
-            TilesView.navigateUpOrDown(direction, allowWrap: allowWrap)
+            Windows.navigateVertically(down: direction == .down, allowWrap: allowWrap)
         } else {
             Windows.cycleSelectedWindowIndex(direction.step(), allowWrap: allowWrap)
         }
+        (TilesView.scrollView?.documentView as? TilesDocumentView)?.cancelDraggingTimer()
+        CursorEvents.resetDeadzone()
     }
 
     static func previousWindowShortcutWithRepeatingKey() {
@@ -341,7 +350,7 @@ class App: AppCenterApplication {
             Preferences.cursorFollowFocus == .differentScreen && (Spaces.screenSpacesMap.first { $0.value.contains { space in window.spaceIds.contains(space) } })?.key != NSScreen.active()?.cachedUuid()) {
             moveCursorToSelectedWindow(window)
         }
-        endHideUi()
+        endHideUi(didSwitchWindow: window != nil)
     }
 
     static func moveCursorToSelectedWindow(_ window: Window) {
@@ -354,48 +363,78 @@ class App: AppCenterApplication {
     static func refreshOpenUiAfterExternalEvent(_ windowsToScreenshot: [Window], windowRemoved: Bool = false,
                                               immediately: Bool = false) {
         WindowThumbnails.refreshAsync(windowsToScreenshot, .refreshUiAfterExternalEvent, windowRemoved: windowRemoved)
-        let repaint = {
-            guard SwitcherSession.isActive else { return }
-            if !Windows.updatesBeforeShowing() { hideUi(); return }
-            refreshUi(true)
+        guard let session = SwitcherSession.current else { return }
+        session.catalogueNeedsRefresh = !immediately
+        if immediately {
+            // Attention changes the default destination. A release can be next in the input queue.
+            guard Windows.updatesBeforeShowing() else { return hideUi() }
+            Windows.updateSelectedWindow()
         }
-        if immediately { switcherUiRepaintCoalescer.requestImmediately(repaint) }
-        else { switcherUiRepaintCoalescer.request(repaint) }
+        requestPresentation(.layout, for: session, urgent: immediately)
+    }
+
+    static func requestPresentation(_ work: RepaintCoalescer.Work, for session: SwitcherSession, urgent: Bool = false) {
+        guard session.gridIsPresented, SwitcherSession.current === session else { return }
+        session.repaints.request(work, urgent: urgent) { [weak session] work in
+            guard let session, SwitcherSession.current === session, session.gridIsPresented else { return }
+            switch work {
+            case .selection: presentSelection(session)
+            case .layout:
+                let reconcile = session.catalogueNeedsRefresh
+                session.catalogueNeedsRefresh = false
+                if reconcile, !Windows.updatesBeforeShowing() { return hideUi() }
+                refreshUi(true, reconcileSelection: reconcile)
+            }
+        }
     }
 
     #if DEBUG
     static func deferRepaintsForQa(_ milliseconds: Int) {
-        switcherUiRepaintCoalescer.deferRepaints(milliseconds: milliseconds)
+        SwitcherSession.current?.repaints.deferRepaints(milliseconds: milliseconds)
     }
     #endif
 
-    static func refreshUi(_ preserveScrollPosition: Bool = false) {
-        MainThreadStall.step()
-        guard SwitcherSession.isActive else { return }
-        let preservedScrollOrigin = preserveScrollPosition ? TilesView.currentScrollOrigin() : nil
+    static func refreshUiAfterSearchChange() {
+        guard let session = SwitcherSession.current else { return }
         Windows.updateSelectedWindow()
+        if session.gridIsPresented { refreshUi(true, reconcileSelection: false) }
+    }
+
+    private static func refreshUi(_ preserveScrollPosition: Bool = false, reconcileSelection: Bool = true) {
+        MainThreadStall.step()
+        guard let session = SwitcherSession.current else { return }
+        if reconcileSelection { Windows.updateSelectedWindow() }
+        let preservedScrollOrigin = preserveScrollPosition ? TilesView.currentScrollOrigin() : nil
         Windows.logTileDump("refreshUi")
-        guard SwitcherSession.isActive else { return }
+        guard SwitcherSession.current === session else { return }
         TilesPanel.shared.updateContents(preservedScrollOrigin)
-        guard SwitcherSession.isActive else { return }
-        Windows.voiceOverWindow() // at this point TileViews are assigned to the window, and ready
-        guard SwitcherSession.isActive else { return }
-        WindowThumbnails.previewSelectedIfNeeded()
-        guard SwitcherSession.isActive else { return }
+        guard SwitcherSession.current === session else { return }
+        presentSelection(session, afterLayout: true)
         Applications.refreshBadgesAsync()
     }
 
-    static func showUiOrCycleSelection(_ shortcutIndex: Int, _ forceDoNothingOnRelease_: Bool) {
+    private static func presentSelection(_ session: SwitcherSession, afterLayout: Bool = false) {
+        let intent = session.takePresentation()
+        TilesView.presentSelection(session, scrollTo: intent.scrollTarget ?? (session.gridIsPresented ? nil : session.selectedTarget))
+        guard session.gridIsPresented, SwitcherSession.current === session else { return }
+        TilesView.requestTileResponder(intent.responderTarget ?? (afterLayout ? session.selectedTarget : nil), session)
+        if afterLayout || intent.refreshPreview { WindowThumbnails.previewSelectedIfNeeded() }
+        if intent.refreshPreview { WindowThumbnails.fetchPreviewFrames() }
+    }
+
+    static func showUiOrCycleSelection(_ shortcutIndex: Int, _ forceDoNothingOnRelease_: Bool, _ pressedAt: DispatchTime? = nil) {
+        guard !StartupRecovery.isRecovering else { return }
         MainThreadStall.step()
         if !SwitcherSession.isActive { DismissalInput.cancel() }
         OnboardingPopover.switcherWasSummoned()
         let session = SwitcherSession.current ?? {
             let new = SwitcherSession()
+            new.openingPress = pressedAt
             // The window set as it stood at the press. Only something ABSENT from it can be a newcomer that
             // the default pick steps over — see `SwitcherSession.windowIdsAtSummon`.
             new.windowIdsAtSummon = Set(Windows.list.map { $0.id })
             SwitcherSession.current = new
-            KeyboardEvents.updateEscapeAbsorptionTap() // session opened: enable Esc keyDown tap if bound (#5585)
+            KeyboardEvents.enableEscapeAbsorptionForSession()
             return new
         }()
         session.forceDoNothingOnRelease = forceDoNothingOnRelease_
@@ -404,6 +443,8 @@ class App: AppCenterApplication {
         if session.isFirstSummon || shortcutIndex != session.shortcutIndex {
             delayedDisplayWork?.cancel()
             delayedDisplayWork = nil
+            awaitingActivation?.cancel()
+            awaitingActivation = nil
             NSScreen.updatePreferred()
             let isLaunchSummon = isVeryFirstSummon
             if isVeryFirstSummon {
@@ -413,11 +454,9 @@ class App: AppCenterApplication {
             if !session.isFirstSummon { SearchDiscoveryHint.shared.cancel() }
             session.isFirstSummon = false
             session.shortcutIndex = shortcutIndex
-            // Hide instantly so the rebuild for a different shortcut (Appearance change, layout
-            // recalc) is invisible. `TilesPanel.show()` flips alpha back to 1 once everything is
-            // in its final state. No-op on first summon (panel was orderOut'd with alpha=0).
-            TilesPanel.shared.alphaValue = 0
-            ProTransitionManager.shared.onSwitcherShown()
+            session.gridIsPresented = false
+            session.navigation = SwitcherGridNavigation()
+            session.repaints.cancel()
             let shouldStartInSearchMode = Preferences.effectiveShortcutStyle(shortcutIndex) == .searchOnRelease
             TilesView.startSearchSession(shouldStartInSearchMode)
             if shouldStartInSearchMode {
@@ -425,26 +464,32 @@ class App: AppCenterApplication {
             }
             if !Windows.updatesBeforeShowing() { hideUi(); return }
             Windows.setInitialSelectedAndHoveredWindowIndex()
-            // The very first summon of a launch can beat the launch inventory: AltTab has been alive for a
-            // few hundred milliseconds, nothing has been discovered yet, and the panel opens EMPTY and fills
-            // itself under the user's eyes a beat later. Nobody is served by that frame. Ask for the scan
-            // now and let the panel wait for it — capped, because a desktop that genuinely has no window
-            // still has to be told so, and measured against the ~280ms an inventory takes to land.
-            let awaitingLaunchInventory = isLaunchSummon && Windows.list.isEmpty
+            // A second shortcut can change the appearance while the panel is still ordered front.
+            TilesPanel.shared.alphaValue = 0
+            ProTransitionManager.shared.onSwitcherShown()
+            // Discovery lands one window at a time: a nonempty list can still omit the front app. C-01
+            // caught TextEdit arriving 13ms before Finder and bypassing the empty-list grace. Wait for a
+            // pending inventory too, capped so an unavailable app cannot hold the first summon forever.
+            let awaitingLaunchInventory = isLaunchSummon && (Windows.list.isEmpty || WindowSurfaceInventory.isDiscoveryPending)
             if awaitingLaunchInventory { Applications.manuallyRefreshAllWindows() }
             let displayDelay = awaitingLaunchInventory
                 ? DispatchTimeInterval.milliseconds(max(Preferences.windowDisplayDelayInMs, launchInventoryGraceInMs))
                 : Preferences.windowDisplayDelay
             if displayDelay == DispatchTimeInterval.milliseconds(0) {
-                buildUiAndShowPanel()
+                showAfterActivation(session, delayed: false)
             } else {
                 let work = DispatchWorkItem { [weak session] in
                     guard let session, SwitcherSession.current === session else { return }
                     delayedDisplayWork = nil
-                    buildUiAndShowPanel(true)
+                    showAfterActivation(session, delayed: true)
                 }
                 delayedDisplayWork = work
-                DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + displayDelay, execute: work)
+                // Keep the full startup discovery grace. Queue even an elapsed deadline so dismissal can cancel it.
+                let now = DispatchTime.now()
+                let start = awaitingLaunchInventory ? now : min(pressedAt ?? now, now)
+                let deadline = start + displayDelay
+                DispatchQueue.main.asyncAfter(deadline: deadline, execute: work)
+                if deadline > now, !awaitingLaunchInventory { TilesView.prepareGridDuringDelay(session) }
             }
         } else {
             cycleSelection(.leading)
@@ -452,39 +497,73 @@ class App: AppCenterApplication {
         }
     }
 
+    private static func showAfterActivation(_ session: SwitcherSession, delayed: Bool) {
+        guard let deadline = WindowServerEvents.displayDeadline(Preferences.appsToShow[session.shortcutIndex]) else {
+            buildUiAndShowPanel(delayed)
+            return
+        }
+        let work = DispatchWorkItem { [weak session] in
+            guard let session, SwitcherSession.current === session else { return }
+            awaitingActivation = nil
+            buildUiAndShowPanel(true)
+        }
+        awaitingActivation = work
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: work)
+    }
+
+    static func frontmostAppConfirmed() {
+        guard let work = awaitingActivation else { return }
+        DispatchQueue.main.async {
+            guard awaitingActivation === work else { return }
+            work.cancel()
+            awaitingActivation = nil
+            buildUiAndShowPanel(true)
+        }
+    }
+
     static func buildUiAndShowPanel(_ listChangedSincePress: Bool = false) {
         MainThreadStall.step()
-        guard SwitcherSession.isActive else { return }
+        guard let opening = SwitcherSession.current else { return }
         // A delayed show renders a list that was filtered at the PRESS. Windows discovered during the delay
         // are appended with `shouldShowTheUser` still at its default `true`, and the repaint that would
         // filter them is coalesced onto a trailing edge, so the first frame can draw a window the filters exclude.
         // Measured on a cold start: three tabs of a 4-tab Finder group were adopted 28ms before the grace
         // expired, and the group opened unfolded as 3 tiles, then folded a beat later (measured live).
         if listChangedSincePress, !Windows.updatesBeforeShowing() { hideUi(); return }
+        TilesView.prepareSearchFieldForPresentation(opening)
         Appearance.update()
-        guard SwitcherSession.isActive else { return }
+        guard SwitcherSession.current === opening else { return }
         TilesView.swapBackgroundViewIfNeeded()
-        guard SwitcherSession.isActive else { return }
+        guard SwitcherSession.current === opening else { return }
         refreshUi()
-        guard SwitcherSession.isActive else { return }
+        guard SwitcherSession.current === opening else { return }
         TilesPanel.shared.show()
+        guard SwitcherSession.current === opening else { return }
+        opening.gridIsPresented = true
+        TilesView.requestTileResponder(opening.selectedTarget, opening)
         WindowThumbnails.previewSelectedIfNeeded()
-        // enqueue the full-res Preview fetches BEFORE the thumbnail pass below, so the Preview sharpens first
-        WindowThumbnails.fetchPreviewFrames()
         if TilesView.isSearchEditing {
             TilesView.enableSearchEditing()
         }
         KeyRepeatTimer.startRepeatingKeyNextWindow()
-        let prioritizedIds = TilesView.windowIdsInViewport()
-        WindowThumbnails.refreshAsync(Windows.list, .refreshOnlyThumbnailsAfterShowUi, prioritizedIds: prioritizedIds)
-        #if DEBUG
-        let shownSession = SwitcherSession.current
-        // CoreAnimation cannot commit the first frame until this main-runloop turn ends.
-        DispatchQueue.main.async { [weak shownSession] in
-            guard let shownSession, SwitcherSession.current === shownSession else { return }
+        refreshCapturesAfterPresenting(opening)
+    }
+
+    private static func refreshCapturesAfterPresenting(_ opening: SwitcherSession) {
+        let shortcutIndex = opening.shortcutIndex
+        // Capture requests also send work to WindowServer. Let the panel commit its first frame
+        // before starting that work, even though the captures themselves already run off main.
+        DispatchQueue.main.async { [weak opening] in
+            guard let opening, SwitcherSession.current === opening, opening.gridIsPresented,
+                  opening.shortcutIndex == shortcutIndex else { return }
+            #if DEBUG
             Logger.debug { "show[firstFrameReady]" }
+            #endif
+            // Put the full-resolution Preview ahead of the thumbnails so it sharpens first.
+            WindowThumbnails.fetchPreviewFrames()
+            WindowThumbnails.refreshAsync(Windows.list, .refreshOnlyThumbnailsAfterShowUi,
+                                          prioritizedIds: TilesView.windowIdsInViewport())
         }
-        #endif
     }
 
     static func checkIfShortcutsShouldBeDisabled(_ activeWindow: Window?, _ activeApp: Application?) {
@@ -519,7 +598,7 @@ class App: AppCenterApplication {
     /// sources, so both threads get every event), and the gesture state in `TrackpadEvents` is unlocked on
     /// the grounds that one thread reaches it. Two of them segfault in `GestureTracker.prune`.
     static func continueAppLaunchAfterPermissionsAreGranted() {
-        guard !didContinueAppLaunch else {
+        guard !didContinueAppLaunch, !StartupRecovery.isRecovering else {
             Logger.warning { "launch continuation asked for twice; ignoring" }
             return
         }
@@ -545,19 +624,10 @@ class App: AppCenterApplication {
         InputSourceEvents.observe()
         ScreenLockEvents.observe()
         SleepWakeEvents.observe()
+        NativeAppWindows.source.start()
         Applications.initialDiscovery()
-        // The one initial window inventory; later ones ride events + switcher shows. It belongs here, not in
-        // the WindowServer tap: the tap is installed before the permission gate, and this needs `Spaces.refresh`
-        // to have run (the sweep bails on an empty Space list). Deferred a beat so it doesn't compete with the
-        // rest of launch.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            // The seed is NOT fired on the next line any more. This refresh is asynchronous: measured
-            // 2026-08-25, its windows land ~280ms later, so a seed here ranked an empty model and the
-            // first-summon call was left doing the whole job, after that summon had already drawn.
-            // `Windows.reseedZOrderDuringStartup` re-makes the guess as the windows actually arrive.
-            Applications.manuallyRefreshAllWindows()
-        }
         KeyboardEvents.addEventHandlers()
+        guard !StartupRecovery.isRecovering else { return }
         // Evaluate the "ignore shortcuts" exception for whatever app is already frontmost at launch (#5842):
         // no didActivateApplication fires for it, so without this an app blacklisted with ignore=.always keeps
         // AltTab's shortcut registered after an auto-update relaunch until the user switches away and back.
@@ -565,7 +635,9 @@ class App: AppCenterApplication {
             checkIfShortcutsShouldBeDisabled(frontmostApp.focusedWindow, frontmostApp)
         }
         CursorEvents.observe()
+        guard !StartupRecovery.isRecovering else { return }
         TrackpadEvents.observe()
+        guard !StartupRecovery.isRecovering else { return }
         // With the other taps, not with `WindowServerEvents`: it needs Accessibility (`tapCreate` returns nil
         // without it) and the input-devices runloop, neither of which exists before this point.
         WindowAttentionEvents.observe()
@@ -598,10 +670,13 @@ class App: AppCenterApplication {
         // Created now rather than on the first prompt: its observers cancel prompts queued before that.
         let promptHost = ProPromptHost.shared
         ProTransitionManager.shared.onAction = { promptHost.dispatch($0) }
-        ProTransitionManager.shared.onAppLaunchComplete()
+        ProTransitionManager.shared.onAppLaunchComplete(didUpdate: PreferencesMigrations.didUpdate)
         #if DEBUG
         if QaLifecycle.enabled { QaLifecycle.finishedLaunching = true; QaLifecycle.launchCount += 1 }
         #endif
+        StartupRecovery.becameReady()
+        // Start discovery after this launch turn so it can fill the first switcher frame.
+        DispatchQueue.main.async { Applications.manuallyRefreshAllWindows() }
         Logger.info { "Finished launching AltTab" }
     }
 }

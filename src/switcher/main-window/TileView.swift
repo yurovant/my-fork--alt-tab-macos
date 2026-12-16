@@ -15,6 +15,14 @@ class TileView: FlippedView {
     var windowlessAppIndicator = WindowlessAppIndicator(tooltip: TileView.noOpenWindowToolTip)
     private var fullTitle = ""
     private var fullTitleWidth = CGFloat(0)
+    private struct PlainTitle: Equatable {
+        let text: String
+        let font: NSFont
+        let color: NSColor
+        let alignment: NSTextAlignment
+        let lineBreakMode: NSLineBreakMode
+    }
+    private var displayedTitle: PlainTitle?
     private struct TruncationKey: Hashable {
         let title: String
         let font: NSFont
@@ -24,14 +32,9 @@ class TileView: FlippedView {
     private typealias TruncatedTitle = (text: String, visibleToOriginal: [Int?], ellipsisIndex: Int?)
     private static var truncationCache = [TruncationKey: TruncatedTitle]()
 
-    var mouseUpCallback: (() -> Void)!
-    var mouseMovedCallback: (() -> Void)!
-    var indexInRecycledViews: Int!
+    private var boundIndex = 0
 
-    var isFirstInRow = false
-    var isLastInRow = false
-    var indexInRow = 0
-    var numberOfViewsInRow = 0
+    var rowPosition = TileGridLayout.RowPosition(column: 0, count: 1, leftToRight: true)
 
     // for VoiceOver cursor; gate on window != nil so recycled TileViews not in the
     // current hierarchy are skipped by AppKit's key-view loop walker (called e.g.
@@ -55,7 +58,17 @@ class TileView: FlippedView {
 
     func mouseMoved() {
         updateLabelTooltipIfNeeded()
-        mouseMovedCallback()
+        hoverBoundWindow()
+    }
+
+    func hoverBoundWindow() {
+        guard let window_, let index = Windows.index(of: window_, hint: boundIndex) else { return }
+        Windows.updateSelectedAndHoveredWindowIndex(index, true)
+    }
+
+    func focusBoundWindow() {
+        guard let window_, Windows.index(of: window_, hint: boundIndex) != nil, Windows.shouldDisplay(window_) else { return }
+        App.focusSelectedWindow(window_)
     }
 
     private func updateLabelTooltipIfNeeded() {
@@ -78,34 +91,21 @@ class TileView: FlippedView {
         return CGRect(origin: .zero, size: frame.size)
     }
 
-    func updateRecycledCellWithNewContent(_ element: Window, _ index: Int, _ newHeight: CGFloat) {
+    func updateRecycledCellWithNewContent(_ element: Window, _ index: Int, _ tileFrame: CGRect, _ thumbnailSize: CGSize, iconPlaceholder: Bool) {
         window_ = element
+        boundIndex = index
         label.toolTip = nil
         applyCurrentStyle()
-        updateValues(element, index)
-        updateSizes(newHeight)
+        updateValues(element, thumbnailSize, iconPlaceholder: iconPlaceholder)
+        updateSizes(tileFrame)
         updatePositions()
         applySearchHighlight()
     }
 
-    func drawHighlight() {
-        if Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex) == .appIcons {
-            let session = SwitcherSession.current
-            let isFocused = indexInRecycledViews == (session?.selectedIndex ?? 0)
-            let isHovered = indexInRecycledViews == session?.hoveredIndex
-            let shouldBeVisible = isFocused || isHovered
-            // Update the frame BEFORE unhiding. `applyCurrentStyle()` already set
-            // `label.isHidden = true` in `updateRecycledCellWithNewContent`; the label's frame is
-            // still at its previous-style position (e.g. right-of-icon from thumbnails). Setting
-            // `isHidden = false` first would briefly reveal the label at the stale position before
-            // `updateAppIconsLabelFrame()` moves it under the icon — that's the "title slides from
-            // right of icon to under the icon" frame the user reported during cross-style summons.
-            if shouldBeVisible {
-                updateAppIconsLabelFrame()
-            }
-            label.isHidden = !shouldBeVisible
-            updateAppIconsLabel(isFocused: isFocused, isHovered: isHovered)
-        }
+    func showAppIconsLabel() {
+        // A reused label can still have its side-by-side frame from thumbnail mode until this point.
+        updateAppIconsLabelFrame()
+        label.isHidden = false
     }
 
     func updateDockLabelIcon(_ dockLabel: String?) {
@@ -162,6 +162,7 @@ class TileView: FlippedView {
     /// Per-show layout (`updateRecycledCellWithNewContent`) already refreshes frames and content; this
     /// only covers the state baked at construction time.
     func reapplyAppearance() {
+        displayedTitle = nil
         label.reapplyAppearance()
         statusIcons.reapplyAppearance()
         windowlessAppIndicator.reapplyAppearance()
@@ -217,7 +218,8 @@ class TileView: FlippedView {
         let style = Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex)
         thumbnail.isHidden = Appearance.hideThumbnails
         statusIcons.isHidden = style == .appIcons
-        label.alignment = style == .appIcons ? .center : .natural
+        let alignment: NSTextAlignment = style == .appIcons ? .center : .natural
+        if label.alignment != alignment { label.alignment = alignment }
         label.isHidden = style == .appIcons
         rebuildDockLabelIconIfIconSizeChanged()
     }
@@ -229,75 +231,15 @@ class TileView: FlippedView {
         rebuildDockLabelIcon()
     }
 
-    private func updateAppIconsLabel(isFocused: Bool, isHovered: Bool) {
-        let selectedIndex = SwitcherSession.current?.selectedIndex ?? 0
-        let focusedView = TilesView.recycledViews[selectedIndex]
-        var hoveredView: TileView? = nil
-        if let hovered = SwitcherSession.current?.hoveredIndex {
-            hoveredView = TilesView.recycledViews[hovered]
-        }
-        // Always move the frame BEFORE unhiding (see comment in `drawHighlight`). Hide-before-show
-        // is fine in either order because hiding doesn't reveal a stale position.
-        if isFocused || (!isFocused && !isHovered) {
-            hoveredView?.label.isHidden = true
-            focusedView.updateAppIconsLabelFrame()
-            focusedView.label.isHidden = false
-        } else if isHovered {
-            focusedView.label.isHidden = true
-            if let hoveredView {
-                hoveredView.updateAppIconsLabelFrame()
-                hoveredView.label.isHidden = false
-            }
-        }
-    }
-
-    private func getMaxAllowedLabelWidth() -> CGFloat {
-        let viewWidth = frame.width
-        let maxAllowedWidth = min(viewWidth * 2, TilesView.thumbnailsWidth)
-        let availableLeftWidth = isFirstInRow ? 0 : CGFloat(indexInRow) * viewWidth
-        let availableRightWidth = isLastInRow ? 0 : CGFloat(numberOfViewsInRow - 1 - indexInRow) * viewWidth
-        let totalWidth = availableLeftWidth + availableRightWidth + viewWidth
-        let maxLabelWidth = min(totalWidth, maxAllowedWidth)
-        return maxLabelWidth - Appearance.intraCellPadding * 2
-    }
-
     private func updateAppIconsLabelFrame() {
-        let viewWidth = frame.width
-        let labelWidth = fullTitleWidth
         let padding = (Appearance.resolvedSize == .small ? 0 : (Appearance.resolvedSize == .medium ? 1 : 2)) * Appearance.intraCellPadding
-        let maxAllowedLabelWidth = getMaxAllowedLabelWidth()
-        let sidesToOffset: CGFloat = (isFirstInRow ? 1 : 0) + (isLastInRow ? 1 : 0)
-        let paddingForOffset = sidesToOffset * padding
-        var effectiveLabelWidth = max(min(labelWidth, maxAllowedLabelWidth), viewWidth) - paddingForOffset
-        // if the label is small, and with an offset only on one side, we reduce its width to center its text
-        if sidesToOffset == 1 && labelWidth <= (effectiveLabelWidth - paddingForOffset) {
-            effectiveLabelWidth -= paddingForOffset
-        }
-        var leftOffset = CGFloat(0)
-        if isFirstInRow {
-            leftOffset = -padding
-        } else if isLastInRow {
-            leftOffset = effectiveLabelWidth - viewWidth + padding
-        } else {
-            let halfNeededOffset = max(0, (effectiveLabelWidth - viewWidth) / 2)
-            let availableLeftWidth = isFirstInRow ? 0 : CGFloat(indexInRow) * viewWidth
-            let availableRightWidth = isLastInRow ? 0 : CGFloat(numberOfViewsInRow - 1 - indexInRow) * viewWidth
-            if availableLeftWidth >= halfNeededOffset && availableRightWidth >= halfNeededOffset {
-                leftOffset = halfNeededOffset
-            } else if availableLeftWidth <= halfNeededOffset && availableRightWidth <= halfNeededOffset {
-                leftOffset = availableLeftWidth
-            } else if availableRightWidth <= halfNeededOffset {
-                leftOffset = min(effectiveLabelWidth - viewWidth - availableRightWidth, availableLeftWidth)
-            } else if availableLeftWidth <= halfNeededOffset {
-                leftOffset = availableLeftWidth
-            }
-        }
-        let xPosition = -leftOffset
+        let bounds = rowPosition.labelBounds(tileWidth: frame.width, titleWidth: fullTitleWidth,
+            viewportWidth: TilesView.thumbnailsWidth, inset: Appearance.intraCellPadding, edgePadding: padding)
         let height = TilesView.layoutCache.labelHeight
         let yPosition = appIcon.frame.maxY + Appearance.intraCellPadding * 2
-        label.frame = NSRect(x: xPosition, y: yPosition, width: effectiveLabelWidth, height: height)
-        label.setWidth(effectiveLabelWidth)
-        label.toolTip = labelWidth >= label.frame.size.width ? fullTitle : nil
+        label.frame = NSRect(x: bounds.x, y: yPosition, width: bounds.width, height: height)
+        label.setWidth(bounds.width)
+        label.toolTip = fullTitleWidth >= label.frame.size.width ? fullTitle : nil
         applySearchHighlight()
     }
 
@@ -308,7 +250,7 @@ class TileView: FlippedView {
         appIcon.updateContents(.cgImage(element.icon), appIconSize)
     }
 
-    private func updateValues(_ element: Window, _ index: Int) {
+    private func updateValues(_ element: Window, _ thumbnailSize: CGSize, iconPlaceholder: Bool) {
         assignIfDifferent(&windowlessAppIndicator.isHidden, !element.isWindowlessApp)
         statusIcons.update(
             isHidden: element.isHidden && !Preferences.hideStatusIcons,
@@ -322,16 +264,10 @@ class TileView: FlippedView {
             }())
         )
         if !thumbnail.isHidden {
+            thumbnail.contentsGravity = element.thumbnail == nil && !iconPlaceholder ? .resizeAspect : .resize
             if let screenshot = element.thumbnail {
-                thumbnail.contentsGravity = .resize
-                let thumbnailSize = TileView.thumbnailSize(element.thumbnailArea?.size, false)
                 thumbnail.updateContents(screenshot, thumbnailSize)
             } else {
-                let reservesWindowGeometry = ThumbnailPlaceholderLayout.reservesWindowGeometry(
-                    element.size, screenRecordingGranted: ScreenRecordingPermission.status == .granted)
-                thumbnail.contentsGravity = reservesWindowGeometry ? .resizeAspect : .resize
-                let sourceSize = reservesWindowGeometry ? element.size : element.icon?.size()
-                let thumbnailSize = TileView.thumbnailSize(sourceSize, !reservesWindowGeometry)
                 if element.icon == nil { thumbnail.releaseImage() }
                 thumbnail.updateContents(.cgImage(element.icon), thumbnailSize)
             }
@@ -339,6 +275,7 @@ class TileView: FlippedView {
         let title = getAppOrAndWindowTitle()
         let labelChanged = label.stringValue != title
         if labelChanged {
+            displayedTitle = nil
             label.stringValue = title
             setAccessibilityLabel(title)
         }
@@ -356,15 +293,12 @@ class TileView: FlippedView {
         updateAppIcon(element)
         updateDockLabelIcon(element.dockLabel)
         setAccessibilityHelp(getAccessibilityHelp(element.application.localizedName, element.dockLabel))
-        mouseUpCallback = { () -> Void in App.focusSelectedWindow(element) }
-        mouseMovedCallback = { () -> Void in Windows.updateSelectedAndHoveredWindowIndex(index, true) }
     }
 
     private func applySearchHighlight() {
-        let attributes = baseTitleAttributes()
-        let query = Search.normalizedQuery(SwitcherSession.current?.searchQuery ?? "")
+        let searchActive = SwitcherSession.current?.searchQuery.isEmpty == false
         let hasAppMatch = window_?.swAppMatchSpan != nil
-        appIconHighlight.isHidden = query.isEmpty || !hasAppMatch
+        appIconHighlight.isHidden = !searchActive || !hasAppMatch
         if !appIconHighlight.isHidden {
             if Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex) == .appIcons {
                 // match the blue focus outline's visual curvature: same cornerRadius/height ratio,
@@ -383,10 +317,15 @@ class TileView: FlippedView {
             }
             appIconHighlight.backgroundColor = Appearance.searchMatchHighlightColor.cgColor
         }
-        if query.isEmpty {
-            label.attributedStringValue = NSAttributedString(string: fullTitle, attributes: attributes)
+        if !searchActive {
+            let title = PlainTitle(text: fullTitle, font: Appearance.font, color: Appearance.fontColor,
+                alignment: label.alignment, lineBreakMode: label.lineBreakMode)
+            guard displayedTitle != title else { return }
+            label.attributedStringValue = NSAttributedString(string: fullTitle, attributes: baseTitleAttributes())
+            displayedTitle = title
             return
         }
+        displayedTitle = nil
         let clippingAttributes = baseTitleAttributes(true)
         let spanRanges = searchSpanRanges()
         let titleChars = Array(fullTitle)
@@ -556,8 +495,8 @@ class TileView: FlippedView {
         (text as NSString).size(withAttributes: attributes).width
     }
 
-    private func updateSizes(_ newHeight: CGFloat) {
-        setFrameWidthHeight(newHeight)
+    private func updateSizes(_ tileFrame: CGRect) {
+        if frame != tileFrame { frame = tileFrame }
         if Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex) != .appIcons {
             let hWidth = frame.width - Appearance.edgeInsetsSize * 2
             let labelWidth = hWidth - appIcon.frame.width - Appearance.appIconLabelSpacing - statusIcons.totalWidth
@@ -639,21 +578,24 @@ class TileView: FlippedView {
         return windowTitle ?? ""
     }
 
-    private func setFrameWidthHeight(_ newHeight: CGFloat) {
-        var contentWidth = CGFloat(0)
-        if Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex) == .thumbnails {
-            // Preferred to the width of the image, and the minimum width may be set to be large.
-            contentWidth = thumbnail.frame.size.width
-        } else if Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex) == .titles {
-            contentWidth = TileView.maxThumbnailWidth() - Appearance.edgeInsetsSize * 2
-        } else {
-            contentWidth = Appearance.iconSize
+    static func thumbnailSource(_ window: Window) -> TileGridLayout.Source {
+        if window.thumbnail != nil { return .init(size: window.thumbnailArea?.size, isIcon: false) }
+        let reserve = ThumbnailPlaceholderLayout.reservesWindowGeometry(window.size, screenRecordingGranted: ScreenRecordingPermission.status == .granted)
+        return .init(size: reserve ? window.size : window.icon?.size(), isIcon: !reserve)
+    }
+
+    static func gridMetrics(_ widthMax: CGFloat, _ height: CGFloat) -> TileGridLayout.Metrics {
+        let insets = Appearance.edgeInsetsSize * 2
+        let fixedWidth: CGFloat?
+        switch Preferences.effectiveAppearanceStyle(SwitcherSession.activeShortcutIndex) {
+        case .thumbnails: fixedWidth = nil
+        case .titles: fixedWidth = maxThumbnailWidth() - insets
+        case .appIcons: fixedWidth = Appearance.iconSize
         }
-        let frameWidth = (contentWidth + Appearance.edgeInsetsSize * 2).rounded()
-        let widthMin = TileView.minThumbnailWidth()
-        let width = max(frameWidth, widthMin).rounded()
-        assignIfDifferent(&frame.size.width, width)
-        assignIfDifferent(&frame.size.height, newHeight)
+        return .init(thumbnailLimit: thumbnailLimit(), minTileWidth: minThumbnailWidth(), fixedContentWidth: fixedWidth,
+            horizontalInsets: insets, tileHeight: height, widthMax: widthMax, padding: Appearance.interCellPadding,
+            isLeftToRight: App.shared.userInterfaceLayoutDirection == .leftToRight, searchVisible: TilesView.isSearchModeOn,
+            centerRows: Preferences.alignThumbnails == .center) // fork: restored v10 "Align windows"
     }
 
     private func getAccessibilityHelp(_ appName: String?, _ dockLabel: String?) -> String {
@@ -717,39 +659,12 @@ class TileView: FlippedView {
     }
 
     static func thumbnailSize(_ imageSize: NSSize?, _ isWindowlessApp: Bool) -> NSSize {
-        guard let imageSize else { return NSSize(width: 0, height: 0) }
-        let imageWidth = imageSize.width
-        let imageHeight = imageSize.height
-        let thumbnailHeightMax = TileView.maxThumbnailHeight()
-            - Appearance.edgeInsetsSize * 2
-            - Appearance.intraCellPadding
-            - Appearance.iconSize
-        let thumbnailWidthMax = TileView.maxThumbnailWidth()
-            - Appearance.edgeInsetsSize * 2
-        // don't stretch very small windows; keep them 1:1 in the switcher
-        if !isWindowlessApp && imageWidth < thumbnailWidthMax && imageHeight < thumbnailHeightMax {
-            return imageSize
-        }
-        let thumbnailHeight = min(imageHeight, thumbnailHeightMax)
-        let thumbnailWidth = min(imageWidth, thumbnailWidthMax)
-        let imageRatio = imageWidth / imageHeight
-        let thumbnailRatio = thumbnailWidth / thumbnailHeight
-        var width: CGFloat
-        var height: CGFloat
-        if thumbnailRatio > imageRatio {
-            // Keep the height and reduce the width
-            width = imageWidth * thumbnailHeight / imageHeight
-            height = thumbnailHeight
-        } else if thumbnailRatio < imageRatio {
-            // Keep the width and reduce the height
-            width = thumbnailWidth
-            height = imageHeight * thumbnailWidth / imageWidth
-        } else {
-            // Enlarge the height to the maximum height and enlarge the width
-            width = thumbnailHeightMax / imageHeight * imageWidth
-            height = thumbnailHeightMax
-        }
-        return NSSize(width: width.rounded(), height: height.rounded())
+        TileGridLayout.thumbnailSize(.init(size: imageSize, isIcon: isWindowlessApp), limit: thumbnailLimit())
+    }
+
+    private static func thumbnailLimit() -> CGSize {
+        CGSize(width: maxThumbnailWidth() - Appearance.edgeInsetsSize * 2,
+            height: maxThumbnailHeight() - Appearance.edgeInsetsSize * 2 - Appearance.intraCellPadding - Appearance.iconSize)
     }
 
     static func iconSize(_ screen: NSScreen = NSScreen.preferred) -> NSSize {

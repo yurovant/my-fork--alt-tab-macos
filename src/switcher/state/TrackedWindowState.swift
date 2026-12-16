@@ -110,6 +110,8 @@ struct TrackedWindow: Equatable {
     /// The last completed AX tab-bar read. `unknown` means no answer was obtained and must never be folded
     /// into `standalone`; the latter is an actual successful read which found no AXTabGroup.
     var tabGroupObservation = TabGroupObservation.unknown
+    /// The latest sibling match can resolve a request before its throttled scan runs.
+    var untrackedTabTitles = [String]()
     /// The last direct Space-membership answer. The displayed `spaceIds` may still be a borrowed tab Space,
     /// so this preserves whether CGS actually answered independently of the derived presentation value.
     var spaceMembershipObservation = SpaceMembershipObservation.unavailable
@@ -447,6 +449,11 @@ struct TrackedWindowState: Equatable {
     /// that is the only thing standing between this class of bug and a green test suite. Measured: eight
     /// fields shipped unbridged (the whole minted-tab handover chain plus `offScreen`), all 817 tests green.
     struct Carried: Equatable {
+        /// Leading move-discovery attempts, including those whose asynchronous admission has not landed yet.
+        var moveDiscoveryAt = [CGWindowID: TimeInterval]()
+        /// A merge can leave the old frames frozen at different sizes as the windows leave their Space.
+        var standaloneSpaceDepartures = [CGWindowID: TimeInterval]()
+        var newTabBarObservedAt = [CGWindowID: TimeInterval]()
         /// Wids the WindowServer took OFF screen (an 816) and has not put back yet. It exists to tell the two
         /// meanings of an order-in apart: a RAISE of a window that was on screen all along (Cmd+`), versus a
         /// RE-SHOW of one that had left it (Space switch, fullscreen exit, un-hide). Only the first is a focus
@@ -489,7 +496,9 @@ struct TrackedWindowState: Equatable {
         /// joined another Space first, which is what a fullscreen transition looks like. Only the Space it is
         /// leaving tells them apart.
         var untrackedJoinedSpace = [CGWindowID: UInt64]()
-        /// Per Space, the most recent JOIN and LEAVE — the raw material of the handover edge. Two tables rather
+        /// Non-nil from the leading edge until the debounced Space reconciliation.
+        var deferredSpaceJoins: Set<CGWindowID>?
+        /// Per Space, the most recent unpaired JOIN and LEAVE — the raw material of the handover edge. Two tables rather
         /// than one because the halves race: whichever lands first waits here for the other, so the pairing is
         /// order-independent by construction (the `HandoverOrder` fuzz axis keeps both directions honest).
         /// Keyed by Space, because that is what makes the two events one event: a window took another's PLACE.
@@ -616,6 +625,46 @@ struct TrackedWindowState: Equatable {
     /// The window at the front of the MRU, i.e. the one the model currently calls "where the user is".
     // periphery:ignore - assertion accessor for the MRU tests
     var mruFrontWid: CGWindowID? { windows.first { $0.lastFocusOrder == 0 }?.wid }
+
+    /// A placeholder represents the same app after its last window disappears. Inherit the existing
+    /// evidence rather than inventing a new focus time; a close can land after the user switched away.
+    mutating func inheritWindowlessFocus(_ id: String, replacing removed: [TrackedWindow] = [],
+                                        previousWindowlessFocus: TimeInterval = 0) {
+        guard let i = windows.firstIndex(where: { $0.id == id && $0.isWindowlessApp }) else { return }
+        let pid = windows[i].pid
+        let departed = removed.filter { $0.pid == pid && !$0.isWindowlessApp }
+        let candidates = departed.isEmpty ? windows.filter { $0.pid == pid && !$0.isWindowlessApp } : departed
+        guard let previous = candidates.min(by: { $0.lastFocusOrder < $1.lastFocusOrder }),
+              previous.focusedAt >= previousWindowlessFocus else {
+            guard previousWindowlessFocus > 0 else { return }
+            windows[i].focusedAt = previousWindowlessFocus
+            _ = recomputeFocusRanks()
+            return
+        }
+        let removedBefore = departed.isEmpty ? 0 : removed.filter { $0.lastFocusOrder < previous.lastFocusOrder }.count
+        // An earlier app replaced during the same bulk close still occupies one slot.
+        let restoredBefore = departed.isEmpty ? 0 : windows.filter { w in
+            w.id != id && w.isWindowlessApp && removed.contains {
+                $0.pid == w.pid && !$0.isWindowlessApp && $0.lastFocusOrder < previous.lastFocusOrder
+            }
+        }.count
+        let inheritedRank = min(max(0, previous.lastFocusOrder - removedBefore + restoredBefore), windows.count - 1)
+        let appendedRank = windows[i].lastFocusOrder
+        for j in windows.indices where j != i && windows[j].lastFocusOrder >= inheritedRank
+            && windows[j].lastFocusOrder < appendedRank {
+            windows[j].lastFocusOrder += 1
+        }
+        windows[i].focusedAt = previous.focusedAt
+        windows[i].lastFocusOrder = inheritedRank
+        _ = recomputeFocusRanks()
+    }
+
+    mutating func noteWindowlessFocus(_ pid: pid_t, at: TimeInterval) -> [CGWindowID]? {
+        guard let i = windows.firstIndex(where: { $0.pid == pid && $0.isWindowlessApp }),
+              !windows.contains(where: { $0.pid == pid && !$0.isWindowlessApp && !isPhantom($0) }) else { return nil }
+        windows[i].focusedAt = max(windows[i].focusedAt, at)
+        return recomputeFocusRanks()
+    }
 
     /// Record that the OS brought `wid` forward at time `at`, then re-derive the ranks. Usually `at` is the
     /// newest time in the model and the window lands at the front, exactly as the old front-and-shift did.
@@ -848,7 +897,7 @@ enum ReducerInput: Equatable {
     // WindowServer events (raw ids in `WsEventRouting.Notification`)
     case windowCreated(wid: CGWindowID, now: TimeInterval, inSpaceTransition: Bool)          // 811
     case windowDestroyed(wid: CGWindowID)                                                    // 804
-    case windowMovedOrResized(wid: CGWindowID, inSpaceTransition: Bool)                      // 806/807
+    case windowMovedOrResized(wid: CGWindowID, resized: Bool = false, inSpaceTransition: Bool)                      // 806/807
     case windowOrderedIn(wid: CGWindowID, now: TimeInterval, inSpaceTransition: Bool)        // 815
     case windowOrderedOut(wid: CGWindowID, inSpaceTransition: Bool)                          // 816
     case windowFocused(wid: CGWindowID, now: TimeInterval)                                   // 808
@@ -923,7 +972,7 @@ enum ReducerInput: Equatable {
     /// (`Windows.sortByLevel`). The order to fall back on for windows AltTab has never seen focused.
     case zOrderRead(widsTopFirst: [CGWindowID])
 
-    /// **The attention reducer committed a decision.** The only input that may move the order: a click or
+    /// **The attention reducer committed a real-window decision.** A click or
     /// Cmd+` naming its target, or an app answering which of its windows it considers focused. AltTab's own
     /// switch is not on that list: it moves the order when the OS reports it, like any other switch. Physical events reach the model through their own cases and change
     /// visibility, geometry, membership and Space — never this.
@@ -935,8 +984,20 @@ enum ReducerInput: Equatable {
 
     // timer checks firing
     case holdReleaseCheck(wid: CGWindowID, attempt: Int)                                     // `checkHoldRelease`
-    case dragOutCheck(wid: CGWindowID, previousRepWid: CGWindowID, attempt: Int)             // `checkDragOut`
+    case dragOutCheck(wid: CGWindowID, previousRepWid: CGWindowID, attempt: Int, attendedWid: CGWindowID? = nil)
     case standaloneTabCheck(wid: CGWindowID, siblingWid: CGWindowID, attempt: Int)
+}
+
+extension BatchCoalescer where Key == CGWindowID {
+    func invalidate(for input: ReducerInput) {
+        // Focus supersedes visibility but carries no fullscreen state. The Space's final read
+        // can be the last opportunity to learn it, even when the window is already visible.
+        if case .attentionCommitted = input {
+            invalidate(input.invalidatedWindowStateReads, retryInFlight: true)
+        } else {
+            invalidate(input.invalidatedWindowStateReads)
+        }
+    }
 }
 
 extension ReducerInput {
@@ -993,10 +1054,8 @@ enum ReducerEffect: Equatable {
     case queryWindowServerState(wids: [CGWindowID])
     /// the same query, after the length of an OS animation (`WindowServerEvents.requeryLater`)
     case queryWindowServerStateLater(wids: [CGWindowID])
-    /// brute-force an app for inactive-tab windows (`Applications.discoverInactiveTabs`). `requesterWid` is
-    /// the window whose AXTabGroup named the missing titles — the scan needs it to reject a candidate that is
-    /// plainly another window's tab (`BruteForceWindowMatch.isPlausibleInactiveTab`).
-    case discoverInactiveTabs(pid: pid_t, untrackedTitles: [String], requesterWid: CGWindowID)
+    /// Schedule a scan for this window's current missing tabs. Another read can complete its group first.
+    case discoverInactiveTabs(requesterWid: CGWindowID)
     /// set `application.focusedWindow`, re-check shortcut disabling, capture the frontmost in background —
     /// the trio every focus-bump site fires
     case applyFocus(CGWindowID)

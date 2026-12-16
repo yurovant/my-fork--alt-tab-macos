@@ -21,7 +21,12 @@ class WindowServerEvents {
     private static var started = false
     private static let ingressLock = NSLock()
     private static var ingress = WsEventIngress()
+    private static var frontCheck = FrontmostAppCheck()
+    private static var frontmostObservation: NSKeyValueObservation?
     private static var ingressDrainScheduled = false
+    #if DEBUG
+    static var delayNextDestructionForQa: CGWindowID?
+    #endif
 
     /// The cadence the shell re-arms the reducer's re-checks on (hold-release, drag-out). The reducer owns the
     /// attempt CAPS (`WindowEventReducer.holdReleaseMaxAttempts` / `dragOutMaxAttempts`); the wall-clock
@@ -36,9 +41,19 @@ class WindowServerEvents {
     /// debounces the 1329/1401 Space-change burst into one settled handler (replaces SpacesEvents)
     private static var spaceChangeWorkItem: DispatchWorkItem?
 
-    static func observe() {
-        guard !started else { return }
-        started = true
+    private static var installed = false
+    private static var guideWindows = Set<CGWindowID>()
+
+    static func watchPermissionGuide(_ windows: Set<CGWindowID>) {
+        guard guideWindows != windows else { return }
+        guideWindows = windows
+        installNotifyProcs()
+        scheduleRequestNotifications()
+    }
+
+    private static func installNotifyProcs() {
+        guard !installed else { return }
+        installed = true
         // Register our notify procs on the (AppKit-shared) main connection. The per-window opt-in is NOT seeded
         // here: `SLSGetOnScreenWindowList` sees only the current Space's on-screen windows, which is a subset
         // of what the inventory sweep enumerates a beat later and misses exactly the windows this opt-in is
@@ -52,13 +67,30 @@ class WindowServerEvents {
             SLSRegisterConnectionNotifyProc(CGS_CONNECTION, notifyProc, n.rawValue, nil)
         }
         Logger.info { "WindowServerEvents: tap installed on cid \(CGS_CONNECTION)" }
+    }
+
+    static func observe() {
+        guard !started else { return }
+        started = true
+        installNotifyProcs()
         // app activation + hidden state have no WindowServer equivalent (they're AppKit concepts) — NSWorkspace
         let center = NSWorkspace.shared.notificationCenter
+        frontmostObservation = NSWorkspace.shared.observe(\.frontmostApplication, options: [.new]) { _, change in
+            guard let app = change.newValue ?? nil else { return }
+            DispatchQueue.main.async {
+                guard let request = frontCheck.observedChange(to: app.processIdentifier),
+                      let owner = Windows.byWindowId[request.window]?.application,
+                      owner.runningApplication.isEqual(app) else { return }
+                confirmActivation(request.pid, replacing: request.previous)
+            }
+        }
         center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
             if let app = runningApp(note), let pid = Applications.knownPid(app) {
+                frontCheck.cancel()
                 Applications.frontmostPid = pid
                 let frontmostApp = Applications.findOrCreate(pid)
                 TrackedWindowStateBridge.dispatch(.appActivated(pid: pid, now: ProcessInfo.processInfo.systemUptime))
+                App.frontmostAppConfirmed()
                 if let frontmostApp {
                     _ = frontmostApp.addWindowlessWindowIfNeeded()
                     App.checkIfShortcutsShouldBeDisabled(frontmostApp.focusedWindow, frontmostApp)
@@ -114,6 +146,10 @@ class WindowServerEvents {
         let batch = ingress.drain()
         ingressDrainScheduled = false
         ingressLock.unlock()
+        if !guideWindows.isEmpty, batch.events.contains(where: {
+            guideWindows.contains($0.w0) || $0.notification == .windowCreated || $0.notification == .windowOrderedIn
+        }) { PermissionGuide.refreshActive() }
+        guard started else { return }
         if batch.coalescedGeometryEvents > 0 {
             Logger.debug { "coalesced \(batch.coalescedGeometryEvents) WindowServer geometry events" }
         }
@@ -128,6 +164,14 @@ class WindowServerEvents {
     /// other app's window doing the same thing costs one throttled window-list read.
     private static func handle(_ n: WsEventRouting.Notification, _ w0: UInt32, _ space: UInt64, _ widInSpace: UInt32,
                               _ at: TimeInterval) {
+        #if DEBUG
+        if n == .windowDestroyed, delayNextDestructionForQa == w0 {
+            delayNextDestructionForQa = nil
+            // P-11 exercises a silent close while the real destruction notice is still outstanding.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { handle(n, w0, space, widInSpace, at) }
+            return
+        }
+        #endif
         switch n {
         case .activeSpaceChanged, .spaceCurrentChanged:
             // The same clock that mutes the transition's window storm also names the burst's LEADING edge:
@@ -147,6 +191,9 @@ class WindowServerEvents {
             unsubscribe(w0)
             WindowSurfaceInventory.remove(w0)
         case .windowOrderedIn:
+            if let window = LocalWindowTracking.localWindow(w0, pid: WindowSurfaceInventory.raw(w0)?.pid) {
+                NativeAppWindows.source.orderedIn(window)
+            }
             // Our own panel's orderedIn is the true "pixels on screen" moment — it can trail the show's
             // main-thread work by ~500ms while the WindowServer settles a Space transition. Anchor the
             // key-repeat grace to it (see `SwitcherSession.panelBecameVisibleAt`).
@@ -177,6 +224,29 @@ class WindowServerEvents {
         MissionControl.surfacesChanged()
     }
 
+    static func displayDeadline(_ filter: AppsToShowPreference) -> DispatchTime? {
+        frontCheck.displayDeadline(filtersByActivation: filter == .active || filter == .nonActive)
+    }
+
+    // A focus notification can precede workspace activation (G-16). It names a candidate,
+    // but only the workspace can confirm which app owns the keyboard.
+    private static func checkFrontmostApp(_ wid: CGWindowID) {
+        let previous = Applications.frontmostPid
+        guard let app = Windows.byWindowId[wid]?.application,
+              let request = frontCheck.begin(app.pid, current: previous, window: wid) else { return }
+        ProcessCallScheduler.frontmostPid { [weak app] front in
+            guard frontCheck.confirm(request, observed: front), let app, Windows.byWindowId[wid]?.application === app else { return }
+            confirmActivation(app.pid, replacing: previous)
+        }
+    }
+
+    private static func confirmActivation(_ pid: pid_t, replacing previous: pid_t?) {
+        guard Applications.frontmostPid == previous else { return }
+        Applications.frontmostPid = pid
+        TrackedWindowStateBridge.dispatch(.appActivated(pid: pid, now: ProcessInfo.processInfo.systemUptime))
+        App.frontmostAppConfirmed()
+    }
+
     /// Turn a WindowServer notification into a `ReducerInput` and dispatch it through the reducer — which owns
     /// every decision this switch used to make inline (`WindowEventReducer.reduce`). Window events key off
     /// `w0` (the wid); Space-membership events (1325/1326) key off `widInSpace`/`space` from the payload.
@@ -185,6 +255,7 @@ class WindowServerEvents {
                               _ widInSpace: CGWindowID, _ now: TimeInterval) {
         switch WsEventRouting.action(for: n) {
         case .noteFocusEvent:
+            checkFrontmostApp(w0)
             TrackedWindowStateBridge.dispatch(.windowFocused(wid: w0, now: now))
         case .remove:
             TrackedWindowStateBridge.dispatch(.windowDestroyed(wid: w0))
@@ -194,14 +265,15 @@ class WindowServerEvents {
             } else if n == .windowOrderedIn {
                 TrackedWindowStateBridge.dispatch(.windowOrderedIn(wid: w0, now: now, inSpaceTransition: inSpaceTransition))
             } else {
-                TrackedWindowStateBridge.dispatch(.windowMovedOrResized(wid: w0, inSpaceTransition: inSpaceTransition))
+                TrackedWindowStateBridge.dispatch(.windowMovedOrResized(wid: w0, resized: n == .windowResized,
+                    inSpaceTransition: inSpaceTransition))
             }
         case .updateSpaceMembership:
-            guard !isOwnWindow(widInSpace) else { return }
+            guard !isLocalTransient(widInSpace) else { return }
             TrackedWindowStateBridge.dispatch(.spaceMembershipChanged(wid: widInSpace, spaceId: space,
                 added: n == .windowAddedToSpace, now: now, inSpaceTransition: inSpaceTransition))
         case .acquireAndDiscriminate:
-            guard !isOwnWindow(w0) else { return }
+            guard !isLocalTransient(w0) else { return }
             TrackedWindowStateBridge.dispatch(.windowCreated(wid: w0, now: now, inSpaceTransition: inSpaceTransition))
         case .spaceTransition:
             // 1329/1401 fire during the transition (manuallyRefreshAllWindows above stays muted ~0.5s to
@@ -213,11 +285,10 @@ class WindowServerEvents {
         }
     }
 
-    /// Our own windows are never tracked, and must not pass for one arriving: a window being created or joining
-    /// the visible Space is what the reducer reads as a new tab on its way (`shouldHoldVisibleThroughDiscovery`),
-    /// and the switcher panel joins every Space the instant it shows.
-    private static func isOwnWindow(_ wid: CGWindowID) -> Bool {
-        NSApp.windows.contains { $0.windowNumber == Int(wid) }
+    /// Joining a Space can hold a tile open for an incoming tab. Showing the switcher itself cannot.
+    private static func isLocalTransient(_ wid: CGWindowID) -> Bool {
+        guard let window = NSApp.window(withWindowNumber: Int(wid)) else { return false }
+        return LocalWindowTracking.isTransient(window)
     }
 
     /// Arm the hold-release re-check (the reducer's `scheduleHoldReleaseCheck` effect): the shell owns the
@@ -234,7 +305,8 @@ class WindowServerEvents {
     /// split: shell timer, reducer verdict (`.dragOutCheck`).
     static func armDragOutCheck(_ wid: CGWindowID, previousRepWid: CGWindowID, attempt: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + recheckInterval) {
-            TrackedWindowStateBridge.dispatch(.dragOutCheck(wid: wid, previousRepWid: previousRepWid, attempt: attempt))
+            TrackedWindowStateBridge.dispatch(.dragOutCheck(wid: wid, previousRepWid: previousRepWid,
+                                                           attempt: attempt, attendedWid: AttentionEngine.currentUserContext.wid))
         }
     }
 
@@ -251,11 +323,45 @@ class WindowServerEvents {
         }
     }
 
-    /// A plain activation names only a process. When the model has no focused-window fact for it, perform the
-    /// one read that fills that hole. The answer carries the issue sequence allocated by `AttentionDriver`,
-    /// and therefore loses to any app answer that overtook it.
-    static func readFocusedWindowOnActivation(_ pid: pid_t) {
-        readFocusedWindow(pid, key: "pid-\(pid)-activation-focus", viaActivationRead: true)
+    /// A missing activation answer must release the driver's outstanding request, including when the
+    /// activation named a process that was not admitted to the switcher.
+    static func readFocusedWindowOnActivation(_ pid: pid_t, retryWhile: (() -> Bool)? = nil) {
+        guard let app = Applications.list.first(where: { $0.pid == pid }) else {
+            return TrackedWindowStateBridge.dispatch(.axFocusedWindowReadFailed(pid: pid))
+        }
+        let generation = app.trackingGeneration
+        func deliver(_ wid: CGWindowID?) {
+            guard Applications.list.contains(where: { $0.pid == pid && $0.trackingGeneration == generation }) else { return }
+            if let wid, wid != 0 {
+                TrackedWindowStateBridge.dispatch(.axFocusedWindowRead(pid: pid, wid: wid, viaActivationRead: true))
+            } else {
+                TrackedWindowStateBridge.dispatch(.axFocusedWindowReadFailed(pid: pid))
+            }
+        }
+        if pid == getpid() {
+            DispatchQueue.main.async { deliver(NativeAppWindows.source.focusedWid()) }
+            return
+        }
+        func finish(_ wid: CGWindowID?) { DispatchQueue.main.async { deliver(wid) } }
+        var retrying = false
+        AXCallScheduler.shared.schedule(key: "pid-\(pid)-activation-focus", pid: pid, retryIfBusy: retryWhile != nil, onGiveUp: { finish(nil) }) {
+            // Only a first observation can retry. Check the visit again after backoff, before asking the app.
+            if retrying, let retryWhile, !DispatchQueue.main.sync(execute: retryWhile) {
+                finish(nil)
+                throw AxError.noAnswer
+            }
+            do {
+                let focused = try focusedWindowElement(pid)
+                if let focused { AXUIElementSetMessagingTimeout(focused, 0.25) }
+                finish(try focused?.cgWindowId(pid: pid))
+            } catch AxError.appUnresponsive {
+                retrying = true
+                throw AxError.appUnresponsive
+            } catch {
+                finish(nil)
+                throw AxError.noAnswer
+            }
+        }
     }
 
     /// **AltTab's own switch is heard from the OS, never assumed.** Once the focus operation has run, ask the
@@ -263,51 +369,44 @@ class WindowServerEvents {
     /// activation, so for an app whose AX focus notifications never arrive this read is the only thing that
     /// says the user moved (`testTwoAltTabsIntoTheSameAppBothMoveTheOrder`). A focus that did not take reads
     /// back the window that kept focus, and the order stays true to the screen (#6055).
-    static func readFocusedWindowAfterFocusing(_ pid: pid_t, attempt: Int = 0) {
-        readFocusedWindow(pid, key: "pid-\(pid)-post-focus", viaActivationRead: false, attempt: attempt)
-    }
-
-    /// A dedicated element carries the measured 250ms cap, so a wedged app can occupy one bounded worker but
-    /// never the main thread or the observer runloop. A read the cap cut short is asked again rather than
-    /// answered empty (`FocusIntentPolicy.focusedWindowAnswer`).
-    private static func readFocusedWindow(_ pid: pid_t, key: String, viaActivationRead: Bool, attempt: Int = 0) {
-        guard Applications.findOrCreate(pid) != nil else { return }
-        AXCallScheduler.shared.schedule(key: key, pid: pid) {
-            let appAx = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appAx, 0.25)
-            // Our own windows (e.g. Preferences) are tracked like any app's; both reads use the pid-aware
-            // wrappers so an own-process query runs AppKit on main.
-            let focused = try FocusIntentPolicy.focusedWindowAnswer {
-                try appAx.attributes([kAXFocusedWindowAttribute], pid: pid).focusedWindow
-            }
-            let wid = focused.flatMap { try? $0.cgWindowId(pid: pid) }
-            DispatchQueue.main.async { focusedWindowAnswered(pid, wid, viaActivationRead, attempt) }
-        }
-    }
-
-    /// The read came back. The post-focus one is the answer the pending switch was waiting for, whether or
-    /// not the app named a window.
-    private static func focusedWindowAnswered(_ pid: pid_t, _ wid: CGWindowID?, _ viaActivationRead: Bool,
-                                              _ attempt: Int) {
-        if !viaActivationRead {
-            guard !readAgainIfTooEarly(pid, wid, attempt) else { return }
+    static func readFocusedWindowAfterFocusing(_ pid: pid_t, _ generation: FocusGeneration, attempt: Int = 0) {
+        guard FocusIntents.shared.mayProceed(generation), Applications.findOrCreate(pid) != nil else { return }
+        if pid == getpid() {
             FocusIntents.shared.heardBack(pid: pid)
+            if let wid = NativeAppWindows.source.focusedWid() {
+                TrackedWindowStateBridge.dispatch(.axFocusedWindowRead(pid: pid, wid: wid, viaActivationRead: false))
+            }
+            return
         }
-        if let wid {
-            return TrackedWindowStateBridge.dispatch(.axFocusedWindowRead(pid: pid, wid: wid,
-                viaActivationRead: viaActivationRead))
+        let previousFront = Applications.frontmostPid
+        AXCallScheduler.shared.schedule(key: "pid-\(pid)-post-focus", pid: pid) {
+            let focused = try FocusIntentPolicy.focusedWindowAnswer { try focusedWindowElement(pid) }
+            let wid = focused.flatMap { try? $0.cgWindowId(pid: pid) }
+            let becameFront = wid != nil && previousFront != pid && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            DispatchQueue.main.async {
+                guard FocusIntents.shared.mayProceed(generation), !readAgainIfTooEarly(pid, wid, generation, attempt) else { return }
+                // Workspace can announce the activation after the app has confirmed its window and
+                // the next shortcut has arrived (SP-09). Apply the observed pair in the same turn.
+                if becameFront { confirmActivation(pid, replacing: previousFront) }
+                FocusIntents.shared.heardBack(pid: pid)
+                if let wid {
+                    TrackedWindowStateBridge.dispatch(.axFocusedWindowRead(pid: pid, wid: wid, viaActivationRead: false))
+                }
+            }
         }
-        // A windowless app, or one refusing the read. The activation read reports it: the model asked for that
-        // read and would otherwise keep waiting on it forever.
-        guard viaActivationRead else { return }
-        TrackedWindowStateBridge.dispatch(.axFocusedWindowReadFailed(pid: pid))
+    }
+
+    private static func focusedWindowElement(_ pid: pid_t) throws -> AXUIElement? {
+        let appAx = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appAx, 0.25)
+        return try appAx.attributes([kAXFocusedWindowAttribute], pid: pid).focusedWindow
     }
 
     /// See `FocusIntentPolicy.answeredTooEarly`.
-    private static func readAgainIfTooEarly(_ pid: pid_t, _ wid: CGWindowID?, _ attempt: Int) -> Bool {
+    private static func readAgainIfTooEarly(_ pid: pid_t, _ wid: CGWindowID?, _ generation: FocusGeneration, _ attempt: Int) -> Bool {
         guard FocusIntents.shared.answeredTooEarly(pid: pid, wid: wid, attempt: attempt) else { return false }
         DispatchQueue.main.asyncAfter(deadline: .now() + FocusIntentPolicy.earlyAnswerRereadDelay) {
-            readFocusedWindowAfterFocusing(pid, attempt: attempt + 1)
+            readFocusedWindowAfterFocusing(pid, generation, attempt: attempt + 1)
         }
         return true
     }
@@ -336,15 +435,16 @@ class WindowServerEvents {
     }
 
     private static func requestNotifications() {
-        var list = Array(wsWindows)
-        guard !list.isEmpty else { return }
+        var list = Array(wsWindows.union(guideWindows))
         // The WHOLE set goes out every time, not the delta. `SLSRequestNotificationsForWindows` REPLACES this
         // connection's watch list; it does not add to it. Sending only the new wids left exactly one window
         // watched and every previously-watched one deaf: measured live, 0 order-outs, 0 destroys and
         // 0 focus events arrived (vs 91 / 143 / 51 for the same tests with the full array), while the
         // connection-wide creates/moves kept coming, so the app looked alive and simply never removed a
         // closed window, never noticed a minimize, and never updated the MRU.
-        SLSRequestNotificationsForWindows(CGS_CONNECTION, &list, Int32(list.count))
+        list.withUnsafeMutableBufferPointer {
+            _ = SLSRequestNotificationsForWindows(CGS_CONNECTION, $0.baseAddress, Int32($0.count))
+        }
         // How many wids we can hear from at all. A window missing from the switcher with no event trail in a
         // capture is either not enumerated or not opted in; this separates the two.
         Logger.debug { "opted in to \(list.count) windows" }

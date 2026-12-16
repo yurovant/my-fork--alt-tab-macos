@@ -40,10 +40,16 @@ re-order under them. It looks free and it is not.
 - **testSpaceTransitionStartedEmitsTheTopologyReadAlone** — `.spaceTransitionStarted` emits exactly
   `[.refreshSpacesTopology]`: no repaint (the mid-churn trap above), and none of the settled branch's
   expensive work.
-- **testSpaceTransitionStartedTouchesNoWindowState** — the leading edge asks the shell to re-read the
-  topology and writes nothing on the model itself, so the state it returns is byte-for-byte the one it got.
+- **testSpaceTransitionStartedTouchesNoWindowState** — the leading edge starts collecting untracked joins
+  and asks the shell to re-read the topology. The tracked windows and current Space stay unchanged.
 
 ### B. The trailing edge keeps the expensive half
+
+- **testWindowsJoiningDuringASpaceSwitchAreDiscoveredWithoutTakingFocus** — a window opened during the
+  animation can join the desktop without another focus or geometry event. At reconciliation discover
+  each untracked joiner still on a visible desktop once. Drop destroyed or departed surfaces and those
+  already tracked. After reconciliation, discover visible arrivals immediately. Neither route promotes
+  a window on a join while creation events are muted.
 
 - **testSpaceChangeSettledKeepsMembershipAndTheStateRequery** — `.spaceChangeSettled` still emits the
   per-window Space sync, the WindowServer state re-query for every tracked window, the shortcut re-check and
@@ -122,7 +128,7 @@ reactive topology read advances it, including the leading edge of a later Space 
 
 ### G. A window admitted on attention learns its Space when its discovery lands
 
-Exact attention (a click, AltTab's own target, an app's focus notification) can admit a window from its
+Exact attention (AltTab's own target or an app's focus notification) can admit a window from its
 WindowServer row before AX discovery describes it. That discovery then lands for a window that is already
 tracked, so it is not `newlyTracked`, and the membership it read was dropped. The window kept
 `.unavailable`, which the app-side close check reads as "outside the query's scope": a window the app had
@@ -143,3 +149,16 @@ capture never matched it (macOS 26, 2026-10-05).
 - **testADiscoveryWithNoFrameAsksTheWindowServerForOne** — a landing with a zero-size frame queries the
   WindowServer for that window.
 - **testADiscoveryWithAFrameAsksNothingMore** — a landing with a real frame adds no query.
+
+## Merging standalone windows of different sizes
+
+During a Terminal merge, three standalone windows left the current Space together and retained their individual frames. When the visible window reports a new tab bar, AltTab can link those departures if the native tab count equals the number of departing windows plus the visible window. `testMergeUsesSimultaneousDeparturesOfUnequalStandaloneWindows` covers a tab bar reported before the departures and checks that a window that leaves later is left ungrouped.
+
+## Switching tabs between two visible Finder windows
+
+A Finder tab can retain another window’s frame while inactive. When a tab takes the place of a window on a Space and the other window still shows a different tab bar, AltTab keeps both windows available through the handover. This holds whichever Space notification arrives first. `testSwitchToIncorrectlyGroupedFinderTabKeepsTheOtherWindowVisible` exercises both orders.
+
+If Finder reports the incoming tab’s bar before its window is ordered in, the two halves of the switch still identify which tab took focus. The other Finder window keeps its place as the return target while the switcher is open. `testEarlyTabBarReadKeepsThePreviousWindowSecondDuringTheSwitch` reproduces this ordering.
+
+If the incoming window reports a different bar or a standalone window, the timing of the two
+Space changes cannot override that observation (testCoincidentSpaceChangesCannotOverrideTwoKnownTabBars).

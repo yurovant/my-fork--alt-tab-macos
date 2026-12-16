@@ -3,11 +3,11 @@
 ## Summary
 
 `KeyRepeatTimerTestable.shouldApplyArtificialRepeat` is the pure decision kernel for the artificial
-key-repeat (hold-to-cycle for modifier-only shortcuts). `KeyRepeatTimer` owns the `DispatchSource`
+key-repeat. `KeyRepeatTimer` owns the `DispatchSource`
 timer; on each tick it asks this kernel whether the tick should actually advance the selection.
 
-The artificial repeat exists because a modifier-only shortcut (e.g. ⌥⇥ where ⇥ has no keycode of its
-own once ⌥ is the hold) gets no OS key-repeat, so AltTab synthesizes one. The timer is armed at
+AltTab supplies repeats for the global next-window shortcut (except Escape) and for a
+modifier-only previous-window shortcut. The timer is armed at
 show-invoke time with the user's `InitialKeyRepeat` delay + `KeyRepeat` rate.
 
 ## The problem it guards (why gate on visibility)
@@ -71,9 +71,11 @@ swallowed backlogs shorter than ~1.4s.
 
 ## The rule (tested)
 
-Inputs are `systemUptime` timestamps. `firedAt` is when the timer fired, `now` when the main thread got to it.
+Inputs are `systemUptime` timestamps. `sampledAt` is taken after the timer queue reads physical key state.
+`now` is when the main thread evaluates that sample. The WindowServer read blocked main for 159 ms in F-06,
+so the timer reads it off main. Samples from a stopped or replaced timer are discarded.
 
-1. **the tick is late** — `now - firedAt >= max(repeatRate, 20ms)` → refuse, whatever the anchors say.
+1. **the tick is late** — `now - sampledAt >= max(repeatRate, 20ms)` → refuse, whatever the anchors say.
 2. **an anchor is known** (`panelBecameVisibleAt ?? panelShownAt`) → apply iff `now - anchor >= initialDelay`.
    The WindowServer's visible timestamp wins when present, being the true pixels-on-screen moment; the show
    timestamp is the guaranteed stand-in.
@@ -91,6 +93,9 @@ physically up, OR the hold modifier is released. The key read is there because C
 event can go missing, and while the hold modifier stays down it is the only thing that sets the state to
 `.up`. Without it, one tap kept the timer running: the selection walked to the last tile and stayed there,
 since cycling refuses to wrap while the timer runs. Modifier-only shortcuts have no key to read.
+If the hold modifier is already up when a tick stops the timer, the switcher also checks whether it
+owes a focus commit. When both release events are missing, the timer may be the last input-related
+work left. This uses the same ordering checks as a release noticed on the next key event.
 
 ---
 
@@ -129,3 +134,18 @@ Mirrors `KeyRepeatTimerTests.swift` 1:1.
 - **testKeepsRepeatingWhileTheKeyIsHeld** — key and hold modifier both down → keeps cycling.
 - **testAModifierOnlyShortcutIgnoresTheKeyRead** — no key of its own to read; its state and the hold
   modifier decide.
+
+### E. Complete gestures with controlled physical input
+
+- With Tab and Option held, a 159 ms physical key read on the first scheduled tick still advances
+  the selection. The following tick advances again while both keys remain down.
+- A key-up sample from a replaced timer cannot stop a new hold of the same shortcut.
+- After reopening with Tab held, delayed modifier changes from before the new Tab press
+  must leave the first repeat armed. Releasing Tab stops it and releasing Option commits
+  the advanced selection once.
+- If Tab and Option are physically up and both release notifications are missing, the scheduled tick
+  stops cycling and focuses the selected target once. A later modifier notification preserves that result.
+- If Tab is up but Option still reads as held, recheck the hold two seconds later even when neither
+  release notification arrives. A late Tab-up replaces the pending check. A silent Option release
+  commits the selected target once. A held modifier, another session, a different shortcut or a
+  pending command must not cause an early commit.

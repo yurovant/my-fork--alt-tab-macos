@@ -177,9 +177,10 @@ Several independent signals locate tabs, used at different times:
     spanned two real windows with B showing ZERO tiles. The "geometry never merges two groups" filter did not
     save it — A's active was the most recently focused, so that filter waived itself as a sanctioned takeover,
     an exception written for members that SHARE a frame and worth nothing across positions.
-  The waiver stays true of the group it formed, so it doesn't withdraw itself and re-split on the next pass. It
-  is position-only: SIZE is what a merge leaves intact, so a differently-sized window is not in the cluster at
-  all and no tab count pulls it in. Residual: merging a window that ALREADY had tabs leaves more members than
+  The waiver stays true of the group it formed, so it doesn't withdraw itself and re-split on the next pass.
+  It applies within a size cluster. For differently sized windows, the reducer can also use the clustered
+  Space departures of previously standalone windows when the new visible window's native tab count accounts
+  for every departure. Residual: merging a window that ALREADY had tabs leaves more members than
   the merged window has tabs (the absorbed group's own wids), so exactness refuses it and that shape keeps
   today's split behaviour.
 - **The merged active may initially be 0×0.** In that interval it cannot join the absorbed windows' size
@@ -280,12 +281,14 @@ names the SPACE left, which identifies a WINDOW only where one window owns a Spa
 everywhere else. Two windowed windows of one app SHARE a Space, and Terminal stacks them at the same frame
 with the same title, so every Space-based test is true of both at once. The handover names a wid.
 
-Recorded by `WindowEventReducer.recordHandover` from whichever half lands first (the delivery order of two
-WindowServer datagrams is not pinned — see the `HandoverOrder` fuzz axis), and deliberately narrow: both wids
-tracked and of the same app, not during a Space transition, within the pairing window. A wrong edge would
-hide a real window, which is the expensive direction. The cost of "both tracked" is that a MINTED switch
-(Finder's brand-new wid, no create event) records no edge — that case keeps its own machinery in
-`pendingGroupInheritance`, and rec26 measured the REUSED switch as the normal one.
+`WindowEventReducer.recordHandover` pairs a join and a leave in either delivery order on the same Space,
+within `recentPairingWindow` and outside a Space transition. Both events are consumed once a pair is
+recorded. Opening another Finder window immediately after opening a tab must preserve the original group,
+including when the new window receives focus before the previous tab's visibility hold expires.
+Likewise, another window leaving just after the switch must preserve which tab the incoming tab replaced.
+While discovery is pending, that later departure also preserves the original group's membership.
+When both windows are tracked, their process IDs must match. When only one is tracked, discovery of the
+other confirms its process ID before applying the edge.
 
 Written RED before the change, so "it worked" had a definition that predated it:
 
@@ -294,6 +297,9 @@ Written RED before the change, so "it worked" had a definition that predated it:
   focused member and is elected visible. X (Space-less, same app, same frame, same title) folded in as B's
   tab: a real tab of A hidden under B's tile. `belongsToTheWindowThatReplacedIt` refuses a candidate whose
   successor is present in the cluster and is not the visible.
+- **testSpacelessTabIsNotFiledUnderASameFrameWindowOnAnotherSpace** — #6146. AltTab launched over two tabbed
+  windows sharing one frame, one per Space. Their background tabs are all Space-less at that frame, so
+  geometry cannot say whose an unlinked one is and leaves it to the AX read of its own window's tab bar.
 - **testDragOutIsDecidedByTheMissingLeaveNotTheFrame** — a tab torn out and dropped back over its parent
   starts at the parent's frame, which `dragOutVerdict` read as a tab switch, and finally ("same frame ⇒ stop
   checking"): the window stayed in the group, hidden as a tab of it. Now a join that REPLACED someone is a
@@ -340,6 +346,10 @@ and silence is not a verdict.
 - **testFullscreenStillFoldsALaggingTabAtTheSameOrigin** — the fold's own case still works.
 
 ### A. geometryGroups
+
+A window moving out of fullscreen can join its ordinary Space before it leaves its fullscreen
+Space. While it belongs to both, another window of the same size cannot claim it as a tab,
+even if AltTab is holding it visible. T-24 verifies that both windows remain individually selectable.
 
 - **testConfirmedVisiblePlusSpacelessIsAGroup** — same app + size, visible holds a Space and carries the
   group's `tabbedSiblingWids` (AX-confirmed), one sibling Space-less → grouped. The tab-switch re-link.
@@ -454,6 +464,7 @@ and silence is not a verdict.
 
 ### B2. matchSiblings — the group token
 
+- **testTabSwitchDoesNotClaimAnotherVisibleWindowThroughAnOldLinkOrDuplicateTitle** — when two Finder windows have identically named tabs, selecting a tab in one keeps the other window available. A visible window that identifies a different tab bar cannot fill a title slot or be adopted through an earlier geometry link.
 - **testTokenClaimsSiblingNoTitleCanName** — #5785's shape (composed titles name nobody, the tab bar made the
   frames disagree): both windows named the same `AXTabGroup` element, so the sibling is matched anyway. One
   title is still reported untracked, and that is pre-existing accounting, not the token: when an app composes
@@ -476,6 +487,15 @@ and silence is not a verdict.
 - **testTokenDoesNotClaimAFullscreenWindow** — entering fullscreen REPLACES the element, so a fullscreen
   window never really shares a windowed group's token; the fullscreen Space invariant is stated here too
   rather than assumed.
+- **testSharedTitleDoesNotClaimTabsOfASameFrameWindowOnAnotherSpace** — #6146 with Ghostty, whose new tabs
+  all read "~". With a same-frame window on another Space, more unlinked Space-less tabs share a title than
+  the active lists, so the title names none of them; each is linked once selected, by its own group token. A
+  title only this window lists still claims its tab.
+- **testStabilityDoesNotKeepMembersReadInAnotherTabGroup** — #6146. Two same-frame tabbed windows on two
+  Spaces: launch geometry can file a Space-less tab of one under the other, since nothing tells them apart
+  there. When that tab is selected, its read names another `AXTabGroup` than the one its linked members were
+  read in. Those members are a different window, so the stability rule lets them go instead of fusing both
+  windows into one group whose single tile is on one Space only.
 
 ### C. positionsCompatible
 

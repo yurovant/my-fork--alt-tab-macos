@@ -1,7 +1,8 @@
 import Cocoa
 
 class Menubar {
-    static var statusItem: NSStatusItem!
+    static var statusItem: NSStatusItem? { statusItemLifecycle.item }
+    private(set) static var isInitialized = false
     static var menu: NSMenu!
     static var permissionCalloutMenuItems: [NSMenuItem]?
     private static var permissionCallout: PermissionCallout?
@@ -9,17 +10,20 @@ class Menubar {
     private static var supportProjectMenuItem: NSMenuItem!
     private static var myAccountMenuItem: NSMenuItem!
     private static let menuDelegate = MenubarMenuDelegate()
-    private static var isVisibleObserver: NSKeyValueObservation?
+    private static let statusItemLifecycle = StatusItemLifecycle(
+        create: makeStatusItem, update: loadPreferredIcon, observeRemoval: observeRemovalFromMenubar,
+        remove: removeStatusItem, onUserRemoval: {
+            Preferences.set("menubarIconShown", "false")
+            GeneralTab.menuIconShownToggle?.setSilently(.off)
+            GeneralTab.menubarIconDropdown?.isEnabled = false
+        })
 
     @discardableResult
-    static func addMenuItem(_ title: String, _ action: Selector, _ keyEquivalent: String, _ symbolName: String?, _ color: NSColor? = nil, _ target: AnyObject? = nil) -> NSMenuItem {
+    private static func addMenuItem(_ title: String, _ action: Selector, _ keyEquivalent: String, _ target: AnyObject) -> NSMenuItem {
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: keyEquivalent)
         item.target = target
-        if #available(macOS 26.0, *), let symbolName {
-            item.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-            if let color {
-                item.image = item.image?.withSymbolConfiguration(.init(paletteColors: [color]))
-            }
+        if #available(macOS 27.0, *) {
+            item.preferredImageVisibility = .hidden
         }
         return item
     }
@@ -34,34 +38,39 @@ class Menubar {
         permissionCalloutMenuItem.view = callout
         let calloutSeparator = NSMenuItem.separator()
         permissionCalloutMenuItems = [permissionCalloutMenuItem, calloutSeparator]
-        addMenuItem(NSLocalizedString("Show", comment: "Menubar option"), #selector(App.showUiFromShortcut0), "", "eye", nil, App.self)
+        addMenuItem(NSLocalizedString("Show", comment: "Menubar option"), #selector(App.showUiFromShortcut0), "", App.self)
         menu.addItem(NSMenuItem.separator())
-        addMenuItem(NSLocalizedString("Settings…", comment: "Menubar option"), #selector(App.showSettingsWindow), ",", "gear", nil, App.self)
-        addMenuItem(NSLocalizedString("Check permissions…", comment: "Menubar option"), #selector(App.checkPermissions), "", "hand.raised", nil, App.self)
+        addMenuItem(NSLocalizedString("Settings…", comment: "Menubar option"), #selector(App.showSettingsWindow), ",", App.self)
+        addMenuItem(NSLocalizedString("Check permissions…", comment: "Menubar option"), #selector(App.checkPermissions), "", App.self)
         menu.addItem(NSMenuItem.separator())
         // fork: no "Check for updates…" (no updater), "About" (alt-tab.app and "Support this project" links) or
         // "Send feedback…" (posts to alt-tab.app)
-        addMenuItem(NSLocalizedString("Debug tools", comment: "Menubar option"), #selector(App.showDebugWindow), "", "scope", nil, App.self)
-        upgradeToProMenuItem = addMenuItem(NSLocalizedString("Get Pro", comment: "Menubar option"), App.upgradeToProAction, "", "star.fill", nil, App.self)
+        addMenuItem(NSLocalizedString("Debug Logs", comment: "Menubar option"), #selector(App.showDebugLogsWindow), "", App.self)
+        upgradeToProMenuItem = addMenuItem(NSLocalizedString("Get Pro", comment: "Menubar option"), App.upgradeToProAction, "", App.self)
         upgradeToProMenuItem.view = UpgradeMenuItemView()
-        myAccountMenuItem = addMenuItem(NSLocalizedString("My Account", comment: ""), App.openAccountAction, "", "person.crop.circle", nil, App.self)
-        supportProjectMenuItem = addMenuItem(NSLocalizedString("Support this project", comment: "Menubar option"), App.supportProjectAction, "", "heart.fill", .red, App.self)
+        myAccountMenuItem = addMenuItem(NSLocalizedString("My Account", comment: ""), App.openAccountAction, "", App.self)
+        supportProjectMenuItem = addMenuItem(NSLocalizedString("Support this project", comment: "Menubar option"), App.supportProjectAction, "", App.self)
         refreshLicenseMenuItems()
         menu.addItem(NSMenuItem.separator())
-        addMenuItem(String(format: NSLocalizedString("Quit %@", comment: "%@ is AltTab"), App.name), #selector(NSApplication.terminate(_:)), "q", nil) // "xmark.rectangle" is not necessary; macos automatically recognizes Quit
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button!.target = self
-        statusItem.button!.action = #selector(statusItemOnClick)
-        statusItem.button!.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        addMenuItem(String(format: NSLocalizedString("Quit %@", comment: "%@ is AltTab"), App.name), #selector(quit(_:)), "q", self)
+        isInitialized = true
         // Apply icon prefs eagerly here, while the status item is still being added to the
         // menubar. Doing it later (from PreferencesEvents.initialize) sets `button.image` after
         // the WindowServer has already laid the menubar out at its imageless default size, then
         // invalidates NSStatusBarContentView mid-FBS-scene-update — `_NSDetectedLayoutRecursion`.
         applyMenubarIconPreferences()
-        observeRemovalFromMenubar()
         #if DEBUG
         installQAMenuMiddleClickMonitor()
         #endif
+    }
+
+    // Tahoe infers symbols for About and Quit from their action selectors.
+    @objc private static func presentApplicationInfo() {
+        App.showAboutWindow()
+    }
+
+    @objc private static func quit(_ sender: NSMenuItem) {
+        App.shared.terminate(sender)
     }
 
     #if DEBUG
@@ -165,16 +174,16 @@ class Menubar {
     /// letting AppKit position the menu and highlight the icon. Clearing `menu` on the next line is
     /// safe because `performClick` doesn't return until menu tracking ends.
     static func popUpMenu() {
+        guard let statusItem else { return }
         statusItem.menu = menu
         statusItem.button!.performClick(nil)
         statusItem.menu = nil
     }
 
     static func menubarIconCallback(_: NSControl?) {
-        // Guard: can be invoked during `LicenseManager.initialize()` (e.g. Pro users where
-        // `onStateChanged` → `ProTransitionManager.onLicenseStateChanged` fires before
-        // `Menubar.setup()`), at which point `statusItem` is still nil.
-        guard statusItem != nil else { return }
+        // License state changes can arrive before the menu is initialized. A hidden icon,
+        // however, must still allow preference changes to recreate the status item.
+        guard isInitialized else { return }
         applyMenubarIconPreferences()
         if let menubarIconDropdown = GeneralTab.menubarIconDropdown {
             menubarIconDropdown.isEnabled = Preferences.menubarIconShown
@@ -182,24 +191,36 @@ class Menubar {
     }
 
     static private func applyMenubarIconPreferences() {
-        if Preferences.menubarIconShown {
-            loadPreferredIcon()
-        } else {
-            statusItem.isVisible = false
-        }
+        statusItemLifecycle.setVisible(Preferences.menubarIconShown)
+    }
+
+    private static func makeStatusItem() -> NSStatusItem {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button!.target = self
+        item.button!.action = #selector(statusItemOnClick)
+        item.button!.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        return item
+    }
+
+    private static func removeStatusItem(_ item: NSStatusItem) {
+        badgeDotLayer?.removeFromSuperlayer()
+        badgeDotLayer = nil
+        // A retained hidden item was reported to intercept Apple-menu clicks on macOS 15.8.1
+        // (#6142). Remove it from NSStatusBar and release our reference when hiding it.
+        NSStatusBar.system.removeStatusItem(item)
     }
 
     // The user can ⌘-drag the icon off the menubar (enabled by `.removalAllowed`). When that
     // happens, `isVisible` flips true→false and we persist the preference. Observing here in
     // `Menubar` rather than in `GeneralTab` means we react whether or not Settings is open.
-    static private func observeRemovalFromMenubar() {
-        statusItem.behavior = .removalAllowed
-        isVisibleObserver = statusItem.observe(\.isVisible, options: [.old, .new]) { _, change in
+    static private func observeRemovalFromMenubar(_ item: NSStatusItem, onRemoval: @escaping () -> Void) -> (() -> Void) {
+        item.behavior = .removalAllowed
+        let observation = item.observe(\.isVisible, options: [.old, .new]) { _, change in
             if change.oldValue == true && change.newValue == false {
-                Preferences.set("menubarIconShown", "false")
-                GeneralTab.menuIconShownToggle?.setSilently(.off)
+                onRemoval()
             }
         }
+        return { observation.invalidate() }
     }
 
     private(set) static var badgeDotLayer: CALayer?
@@ -210,7 +231,7 @@ class Menubar {
     /// The vector PDFs render at the screen's backing scale without changing the button's size.
     private static let iconSize = CGFloat(22)
 
-    static private func loadPreferredIcon() {
+    static private func loadPreferredIcon(_ statusItem: NSStatusItem) {
         let i = Preferences.menubarIcon.indexAsString
         let image = NSImage(named: "menubar-\(i)")!
         image.isTemplate = Preferences.menubarIcon.isTemplate
@@ -257,6 +278,7 @@ class UpgradeMenuItemView: NSView {
     /// rounded highlight rect AppKit draws on hover for the other menu rows; values live in
     /// `NSEdgeInsets` so the constraint code below stays free of inline pixel literals.
     private static let backdropInsets = NSEdgeInsets(top: 1, left: 5, bottom: 1, right: 5)
+    private static let labelInsets = NSEdgeInsets(top: 3, left: 16, bottom: 3, right: 14)
 
     private let label = NSTextField(labelWithString: "")
     /// Auto-layout host for the gradient. Constrained to the row edges with `backdropInsets`,
@@ -285,26 +307,11 @@ class UpgradeMenuItemView: NSView {
         label.alignment = .left
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         addSubview(label)
-        let icon = NSImageView()
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.image = NSImage.fromSymbol(.starFill, pointSize: 11)
-        icon.contentTintColor = .white
-        icon.setContentHuggingPriority(.required, for: .horizontal)
-        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
-        addSubview(icon)
-        // match standard NSMenuItem icon+text positioning. Our font-rendered icons are tight
-        // ink-bounds (no typographic padding around the glyph), so we centre the icon view
-        // inside the same column AppKit reserves for sibling-row icons rather than leading-
-        // align it — otherwise the glyph appears shifted ~3pt left of the other icons.
         NSLayoutConstraint.activate([
-            icon.centerXAnchor.constraint(equalTo: leadingAnchor, constant: 25),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 39),
-        ])
-        NSLayoutConstraint.activate([
-            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 3),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.labelInsets.left),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -Self.labelInsets.right),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: Self.labelInsets.top),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.labelInsets.bottom),
 
             backdrop.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.backdropInsets.left),
             backdrop.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.backdropInsets.right),
@@ -319,7 +326,8 @@ class UpgradeMenuItemView: NSView {
 
     override var intrinsicContentSize: NSSize {
         let labelSize = label.intrinsicContentSize
-        return NSSize(width: ceil(labelSize.width) + 53, height: ceil(labelSize.height) + 6)
+        return NSSize(width: ceil(labelSize.width) + Self.labelInsets.left + Self.labelInsets.right,
+                      height: ceil(labelSize.height) + Self.labelInsets.top + Self.labelInsets.bottom)
     }
 
     override func layout() {

@@ -66,7 +66,7 @@ struct ThrottleSlot<Work> {
     }
 }
 
-/// **When the open switcher repaints after an external event** (`App.switcherUiRepaintCoalescer`).
+/// Timing for catalogue changes in the open switcher (see `RepaintCoalescer`).
 ///
 /// Trailing edge, not leading: a repaint is scheduled one frame out and everything arriving before it
 /// collapses into it. A leading edge paints on the FIRST event of a burst, which is the one moment the
@@ -120,7 +120,7 @@ enum RetryPolicy {
 /// to adopt one — and it is expensive (a full walk of the app's accessibility tree), so it can't simply run on
 /// every tab read.
 ///
-/// The gate is per-app and keyed on the SITUATION (the untracked titles plus the app's window count), because
+/// The gate is per requesting window and keyed on its missing titles and the app's window set, because
 /// that is what says whether anything has changed since we last looked: a tab getting adopted, opened or closed
 /// moves the count or the titles. A new situation is always eligible.
 ///
@@ -135,19 +135,33 @@ enum RetryPolicy {
 /// tabs that have no window to find (`testFinderTabsAllUntracked`) and no number of scans will ever resolve
 /// them. The cap is what keeps that from re-walking the tree on every show forever.
 enum InactiveTabScanPolicy {
-    static let maxAttemptsPerSituation = 3
+    static let retryIntervalMs = 3000
+    // At cold launch Finder can take 80ms to answer the first few reads, then return a whole
+    // group's tabs in 10ms. Leave time for window discovery before spending the rest (C-14/C-15).
+    static let probeRecoveryMs = 350
+    static let tabBarLookback: UInt64 = 48
+    static let maxFruitlessMs = 3 * AxTraversalPolicy.budgetMs
 
-    static func shouldScan(recordedSituation: String?, attempts: Int, situation: String) -> Bool {
-        guard recordedSituation == situation else { return true }
-        return attempts < maxAttemptsPerSituation
+    /// Once the sweep passes this ID, a later slice may never visit it again. Retry only a busy
+    /// reply. Checking the deadline again also leaves an interrupted ID at the resume cursor.
+    static func read<T>(_ mayStartIpc: () -> Bool, _ request: () throws -> T) -> T? {
+        guard mayStartIpc() else { return nil }
+        do {
+            return try request()
+        } catch AxError.appUnresponsive {
+            guard mayStartIpc() else { return nil }
+            return try? request()
+        } catch {
+            return nil
+        }
     }
 
-    /// The attempt count to store after a scan: a scan that ADOPTED something made progress, and the situation
-    /// it produces is new anyway (the window count moved), so it never needs to spend the budget. Only a
-    /// fruitless attempt consumes one.
-    static func attemptsAfterScan(previousAttempts: Int, sameSituation: Bool, adopted: Int) -> Int {
-        guard adopted == 0 else { return 0 }
-        return (sameSituation ? previousAttempts : 0) + 1
+    // Finder on 27.3 placed inactive roots at these offsets from the bar across six
+    // four-tab groups (C-17). These are search hints only. Every candidate needs the
+    // same AX and WindowServer checks, and a miss leaves the whole region to search.
+    static func finderCandidates(near bar: UInt64?) -> [UInt64] {
+        guard let bar, bar >= 34, bar <= UInt64.max - 27 else { return [] }
+        return [bar - 34, bar - 5, bar + 27]
     }
 
     /// How far BELOW an app's lowest known element id a sweep starts. Sized against the measured throughput
@@ -164,29 +178,215 @@ enum InactiveTabScanPolicy {
     /// window we already track names that band. Anchor a margin below it (the tabs we are missing are usually
     /// OLDER than the active tab that named them) and the same 250ms lands on them immediately. A `cursor` from
     /// a previous fruitless attempt wins, so retries make progress instead of re-walking what already failed.
-    static func scanStart(cursor: UInt64?, lowestKnownId: UInt64?) -> UInt64 {
+    static func scanStart(cursor: UInt64?, lowestKnownId: @autoclosure () -> UInt64?) -> UInt64 {
         if let cursor { return cursor }
-        guard let anchor = lowestKnownId else { return 0 }
+        guard let anchor = lowestKnownId() else { return 0 }
         return anchor > scanMargin ? anchor - scanMargin : 0
     }
 
-    /// Where the NEXT sweep of this app resumes.
-    ///
-    /// A sweep stops as soon as it has as many title matches as there are untracked tabs, and the caller then
-    /// throws away the ones parked on ANOTHER window of the same app — they are that window's tabs, not the
-    /// requester's. Those are not "nothing here": they are a find for a different requester, and advancing
-    /// the cursor past them is what made two tab groups of one app permanently uncrossable. Measured, cold
-    /// launch, Finder with two 3-tab groups: the sweep for group B's active tab stopped on group A's two
-    /// tabs and dropped them, the cursor moved past their ids, and the sweep for group A's active tab then
-    /// started ABOVE them and found group B's instead — each requester repeatedly finding only the other's
-    /// tabs, six tabs collapsing to the two that were active (measured live).
-    ///
-    /// So a deferred candidate rewinds the cursor to itself: the very next sweep starts on it, and whichever
-    /// requester owns it adopts it. The attempt budget above still bounds the whole thing.
-    static func nextCursor(adopted: Int, deferredId: UInt64?, sweptTo: UInt64) -> UInt64 {
-        guard adopted == 0 else { return 0 }
-        guard let deferredId else { return sweptTo }
-        return min(deferredId, sweptTo)
+}
+
+/// The cursor belongs to the window asking for these titles. A neighbouring window starts at its own
+/// anchor even if its tabs preceded the last match in this window's sweep.
+struct InactiveTabScanHistory {
+    struct Slice {
+        let start: UInt64
+        let budgetMs: Double
+        let resumeAfterMiss: UInt64?
+        let preferred: [UInt64]
+    }
+
+    struct Situation: Equatable {
+        let titles: [String]
+        let windowSetVersion: UInt64
+
+        init(_ titles: [String], _ windowSetVersion: UInt64) {
+            self.titles = titles.sorted()
+            self.windowSetVersion = windowSetVersion
+        }
+    }
+
+    private var situation: Situation?
+    private var fruitlessMs = 0.0
+    private var cursor: UInt64?
+    private var group: UInt64?
+    private var partial = false
+    private var broadStart: UInt64?
+
+    private func sameSearch(_ key: Situation, _ tabGroup: UInt64?) -> Bool {
+        group == tabGroup && situation == key
+    }
+
+    func next(for key: Situation, availableMs: Double, tabGroup: UInt64? = nil,
+              probeNearBar: Bool = false, lowestKnownId: @autoclosure () -> UInt64?) -> Slice? {
+        let spent = sameSearch(key, tabGroup) ? fruitlessMs : 0
+        let budget = min(availableMs, InactiveTabScanPolicy.maxFruitlessMs - spent)
+        guard budget > 0 else { return nil }
+        let resume: Bool
+        if partial {
+            // Adoption is asynchronous. A different bar can have identical pending titles and window-set version.
+            resume = group == tabGroup && situation.map { key.titles.difference(from: $0.titles).insertions.isEmpty } == true
+        } else {
+            resume = sameSearch(key, tabGroup)
+        }
+        let start = InactiveTabScanPolicy.scanStart(cursor: resume ? cursor : nil, lowestKnownId: lowestKnownId())
+        let probeBudget = min(budget, AxTraversalPolicy.budgetMs / 3)
+        // A match near the bar says nothing about older tabs below the probe's starting ID.
+        // Continue locally while finding tabs, then return to the skipped region on the first miss.
+        if resume, let broadStart {
+            return Slice(start: start, budgetMs: probeBudget, resumeAfterMiss: broadStart, preferred: [])
+        }
+        // A newly discovered Finder tab bar can be near its missing windows while the ordinary
+        // sweep starts thousands of elements earlier. Give it a third of one shared slice (C-16).
+        let lookback = InactiveTabScanPolicy.tabBarLookback
+        if probeNearBar, !resume, let tabGroup, tabGroup > lookback, tabGroup - lookback > start {
+            return Slice(start: tabGroup - lookback, budgetMs: probeBudget, resumeAfterMiss: start,
+                         preferred: InactiveTabScanPolicy.finderCandidates(near: tabGroup))
+        }
+        return Slice(start: start, budgetMs: budget, resumeAfterMiss: nil, preferred: [])
+    }
+
+    /// A fruitless traversal used its whole slice. A window that inherited only a few milliseconds
+    /// keeps the rest of its retry allowance. A partial match keeps the cursor for the same bar.
+    mutating func record(_ key: Situation, adopted: Int, sweptTo: UInt64, budgetMs: Double,
+                         fallbackAfterMiss: UInt64? = nil, tabGroup: UInt64? = nil) {
+        fruitlessMs = adopted == 0 ? (sameSearch(key, tabGroup) ? fruitlessMs : 0) + budgetMs : 0
+        if sweptTo == UInt64.max && adopted == 0 && fallbackAfterMiss == nil { fruitlessMs = InactiveTabScanPolicy.maxFruitlessMs }
+        situation = key
+        group = tabGroup
+        partial = adopted > 0 && adopted < key.titles.count && tabGroup != nil
+        broadStart = partial ? fallbackAfterMiss : nil
+        cursor = adopted == 0 ? (fallbackAfterMiss ?? sweptTo) : (partial ? sweptTo : nil)
+    }
+}
+
+/// One worker per app shares a traversal budget across its requesting windows. A short successful search
+/// leaves time for the next window immediately. A large or unresponsive app still gets at most one slice
+/// of new work per interval, plus an IPC already in flight at the deadline.
+struct InactiveTabScanQueue {
+    enum Next { case idle, wait(Double), awaitBar(UInt64), scan(UInt32, budgetMs: Double) }
+    private var pending = [UInt32]()
+    private var retries = [UInt32]()
+    private var acquisitions = [(wid: UInt32, acquire: () -> Void)]()
+    private var waitingForBar = false
+    private var unreadTwins = Set<UInt32>()
+    private var publication = UInt64(0)
+    private var active = false
+    private var refillAt = 0.0
+    private var remaining = 0.0
+    private let firstScanAt: Double
+
+    let isFinder: Bool
+
+    init(bundleIdentifier: String?, registeredAtMs: Double) {
+        // On a busy cold launch Finder answered four IDs in 85ms while its normal windows
+        // were being acquired. Reserve the shared budget for after that first second (C-16).
+        isFinder = bundleIdentifier == "com.apple.finder"
+        firstScanAt = registeredAtMs + (isFinder ? 1000 : 0)
+    }
+
+    mutating func offer(_ wid: UInt32) -> Bool {
+        if !pending.contains(wid) && !retries.contains(wid) { pending.append(wid) }
+        guard !active else { return false }
+        active = true
+        return true
+    }
+
+    // Two Finder windows can share both frame and titles. Publishing one group's matches
+    // during the next probe can remove a same-named tab from its outstanding titles (C-17).
+    mutating func stage(_ wid: UInt32, acquire: @escaping () -> Void) {
+        acquisitions.append((wid, acquire))
+    }
+
+    func trackedIncludingStaged(_ tracked: Set<UInt32>) -> Set<UInt32> {
+        guard !acquisitions.isEmpty else { return tracked }
+        return tracked.union(acquisitions.map(\.wid))
+    }
+
+    private mutating func publish() {
+        waitingForBar = false
+        unreadTwins.removeAll()
+        let batch = acquisitions
+        acquisitions = []
+        for item in batch { item.acquire() }
+    }
+
+    mutating func retryAfterProbes(_ wid: UInt32) {
+        pending.removeAll { $0 == wid }
+        if !retries.contains(wid) { retries.append(wid) }
+    }
+
+    mutating func expectBar(_ wid: UInt32) {
+        unreadTwins.insert(wid)
+    }
+
+    mutating func resumeAfterBarTimeout(_ token: UInt64) -> Bool {
+        guard waitingForBar, !active, token == publication else { return false }
+        active = true
+        return true
+    }
+
+    mutating func next(nowMs: Double) -> Next {
+        // A visible Finder window can report its bar just after its twin's probe (C-17).
+        // Its offer wakes the queue immediately. A standalone window gets one bounded wait.
+        if pending.isEmpty, retries.isEmpty, !acquisitions.isEmpty, !waitingForBar,
+           remaining > 0, nowMs < refillAt, !unreadTwins.isEmpty {
+            waitingForBar = true
+            active = false
+            publication &+= 1
+            return .awaitBar(publication)
+        }
+        if pending.isEmpty || remaining <= 0 || nowMs >= refillAt { publish() }
+        if pending.isEmpty && !retries.isEmpty {
+            pending = retries
+            retries = []
+            return .wait(Double(InactiveTabScanPolicy.probeRecoveryMs) / 1000)
+        }
+        guard !pending.isEmpty else {
+            active = false
+            return .idle
+        }
+        if nowMs < firstScanAt { return .wait((firstScanAt - nowMs) / 1000) }
+        if nowMs >= refillAt {
+            remaining = AxTraversalPolicy.budgetMs
+            refillAt = nowMs + Double(InactiveTabScanPolicy.retryIntervalMs)
+        }
+        guard remaining > 0 else { return .wait((refillAt - nowMs) / 1000) }
+        let wid = pending.removeFirst()
+        unreadTwins.remove(wid)
+        return .scan(wid, budgetMs: remaining)
+    }
+
+    mutating func spent(_ milliseconds: Double) { remaining -= milliseconds }
+}
+
+/// Native tab bars can contain repeated titles. Only a verified inactive window consumes one occurrence.
+struct MissingTabTitles {
+    private var counts: [String: Int]
+    private(set) var adopted = 0
+
+    init(_ titles: [String]) { counts = titles.reduce(into: [:]) { $0[$1, default: 0] += 1 } }
+
+    func needs(_ title: String) -> Bool { counts[title] != nil }
+
+    // A single WindowServer call for the first hint can outlast the entire probe (C-15).
+    // Validate all hints from the same snapshot. Only verified windows consume a title.
+    mutating func confirmHints<Element, Row>(_ hints: [(UInt32, Element, String)], mayStart: () -> Bool,
+        query: ([UInt32]) -> [UInt32: Row], adopt: (Row, Element, String) -> Bool) -> Bool {
+        guard !hints.isEmpty, mayStart() else { return false }
+        let rows = query(hints.map { $0.0 })
+        for (wid, element, title) in hints {
+            guard let row = rows[wid] else { continue }
+            if consider(title, adopt: { adopt(row, element, title) }) { return true }
+        }
+        return false
+    }
+
+    mutating func consider(_ title: String, adopt: () -> Bool) -> Bool {
+        guard let count = counts[title], adopt() else { return false }
+        counts[title] = count == 1 ? nil : count - 1
+        adopted += 1
+        return counts.isEmpty
     }
 }
 
@@ -247,22 +447,30 @@ enum SurfaceAcquisitionPolicy {
 enum AxTraversalPolicy {
     static let budgetMs: Double = 250
 
-    static func mayStartIpc(elapsedMs: Double) -> Bool {
-        elapsedMs < budgetMs
+    static func mayStartIpc(elapsedMs: Double, budget: Double = budgetMs) -> Bool {
+        elapsedMs < budget
     }
 
     /// Only fully inspected ids advance the resume cursor. A deadline refused between two IPCs leaves
     /// that candidate for the next slice.
-    static func scan<Candidate>(from startId: UInt64, elapsedMs: @escaping () -> Double,
+    static func scan<Candidate>(from startId: UInt64, preferred: [UInt64] = [], budget: Double = budgetMs,
+                                elapsedMs: @escaping () -> Double,
                                 candidate: (UInt64) -> Candidate?,
                                 inspect: (Candidate, () -> Bool) -> Bool) -> UInt64 {
+        // An out-of-order probe cannot advance the contiguous resume cursor.
+        for id in preferred {
+            guard mayStartIpc(elapsedMs: elapsedMs(), budget: budget) else { return startId }
+            if let element = candidate(id), inspect(element, { mayStartIpc(elapsedMs: elapsedMs(), budget: budget) }) {
+                return startId
+            }
+        }
         for id in startId..<UInt64.max {
-            guard mayStartIpc(elapsedMs: elapsedMs()) else { return id }
+            guard mayStartIpc(elapsedMs: elapsedMs(), budget: budget) else { return id }
             var interrupted = false
             var stop = false
             if let element = candidate(id) {
                 stop = inspect(element) {
-                    let allowed = mayStartIpc(elapsedMs: elapsedMs())
+                    let allowed = mayStartIpc(elapsedMs: elapsedMs(), budget: budget)
                     interrupted = interrupted || !allowed
                     return allowed
                 }

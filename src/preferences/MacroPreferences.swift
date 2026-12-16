@@ -1,11 +1,14 @@
 enum MenubarIconPreference: CaseIterable, MacroPreference {
-    // Persisted indices and menubar-N.pdf assets share this order; preserve it across icon redesigns.
+    // Persisted indices and menubar-N.pdf assets share the case order. Settings uses displayOrder.
     case outlined
     case filled
     case colored
     case legacyOutlined
     case legacyFilled
     case legacyColored
+
+    static let defaultIcon = Self.filled
+    static let displayOrder = [defaultIcon] + allCases.filter { $0 != defaultIcon }
 
     var isTemplate: Bool { self != .colored && self != .legacyColored }
 
@@ -417,27 +420,19 @@ enum CrashPolicyPreference: CaseIterable, MacroPreference {
     }
 }
 
-enum ExceptionHidePreference: String/* required for jsonEncode */, CaseIterable, MacroPreference, Codable {
-    case none = "0"
-    case always = "1"
-    case whenNoOpenWindow = "2"
-    case windowTitleContains = "3"
-
+extension ExceptionHidePreference: MacroPreference {
     var localizedString: LocalizedString {
         switch self {
             case .none: return ""
             case .always: return NSLocalizedString("Always", comment: "")
             case .whenNoOpenWindow: return NSLocalizedString("When no open window", comment: "")
             case .windowTitleContains: return NSLocalizedString("Window title contains", comment: "")
+            case .windowTitleDoesNotContain: return NSLocalizedString("Window title does not contain", comment: "")
         }
     }
 }
 
-enum ExceptionIgnorePreference: String/* required for jsonEncode */, CaseIterable, MacroPreference, Codable {
-    case none = "0"
-    case always = "1"
-    case whenFullscreen = "2"
-
+extension ExceptionIgnorePreference: MacroPreference {
     var localizedString: LocalizedString {
         switch self {
             case .none: return ""

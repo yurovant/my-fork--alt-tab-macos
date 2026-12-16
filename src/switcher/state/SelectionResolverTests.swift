@@ -72,6 +72,157 @@ final class SelectionResolverTests: XCTestCase {
         XCTAssertEqual(SelectionResolver.decide(i), .resetThenSelect(1))
     }
 
+    func testQuickReturnFollowsTheObservedChangeOfApplication() {
+        for external in [true, false] {
+            var driver = AttentionDriver()
+            let destination: pid_t = 2
+            var pendingPid: pid_t? = external ? nil : destination
+            var ctx = AttentionDriver.Context(generation: { ProcessGeneration(pid: $0, generation: 1) },
+                representativeOf: { $0 }, frontmostPid: { nil },
+                awaitedGeneration: { pid, _ in pid == pendingPid ? FocusGeneration(rawValue: 1) : nil })
+            var order = ["21", "20", "10"]
+            func apply(_ outcome: AttentionDriver.Outcome) {
+                guard let wid = outcome.wid else { return }
+                let id = String(wid)
+                order.removeAll { $0 == id }
+                order.insert(id, at: 0)
+            }
+            func shortcut() -> String? {
+                var input = inputs(list: order.map { w($0) })
+                input.previousWindowWhileConfirming = driver.previousWindowWhileConfirming.map { String($0.wid) }
+                return SelectionResolver.initialPickIndex(input).map { order[$0] }
+            }
+            apply(driver.decide(.appActivated(pid: destination, now: 0), context: ctx))
+            apply(driver.decide(.axFocusedWindowRead(pid: destination, wid: 20, viaActivationRead: false), context: ctx))
+            apply(driver.decide(.appActivated(pid: 1, now: 0), context: ctx))
+            apply(driver.decide(.axFocusedWindowRead(pid: 1, wid: 10, viaActivationRead: false), context: ctx))
+            XCTAssertEqual(shortcut(), "20")
+            if external { ctx.selectionSnapshot = { (1, true) } }
+            apply(driver.decide(.appActivated(pid: destination, now: 1), context: ctx))
+            XCTAssertEqual(order, ["10", "20", "21"])
+            XCTAssertEqual(shortcut(), "10")
+            if external {
+                ctx.selectionSnapshot = { (1, false) }
+                _ = driver.overviewEnded(context: ctx)
+            }
+            apply(driver.decide(.axFocusedWindowRead(pid: destination, wid: 21, viaActivationRead: false), context: ctx))
+            XCTAssertEqual(order, ["21", "10", "20"])
+            XCTAssertNil(driver.previousWindowWhileConfirming)
+            XCTAssertEqual(shortcut(), "10")
+            pendingPid = 1
+            XCTAssertEqual(shortcut(), "10", "before macOS reports a switch, pressing again retries it")
+            apply(driver.decide(.appActivated(pid: 1, now: 2), context: ctx))
+            XCTAssertEqual(order, ["21", "10", "20"])
+            XCTAssertEqual(shortcut(), "21", "Finder is frontmost but its window read is still pending")
+            apply(driver.decide(.axFocusedWindowRead(pid: 1, wid: 10, viaActivationRead: false), context: ctx))
+            XCTAssertEqual(order, ["10", "21", "20"])
+            XCTAssertEqual(shortcut(), "21")
+        }
+    }
+
+    func testTwoSwitchesQueuedBeforeTheFirstFocusRequestAlternate() {
+        var policy = FocusIntentPolicy()
+        let origin = WindowIdentity(process: ProcessGeneration(pid: 1, generation: 1), wid: 1526)
+        func pick(_ press: TimeInterval?, front: pid_t? = 1, now: TimeInterval = 10.002) -> Int? {
+            var input = inputs(list: [w("1526"), w("1530", focusOrder: 1)], userPickedSelection: false)
+            input.previousWindowWhileConfirming = policy.returnWindow(frontPid: front, now: now, pressedAt: press).map { String($0.wid) }
+            return SelectionResolver.initialPickIndex(input)
+        }
+        XCTAssertEqual(pick(9.5), 1)
+        _ = policy.request(wid: 1530, pid: 2, now: 10, origin: origin)
+        XCTAssertEqual(pick(9.9), 0)
+        XCTAssertEqual(pick(10.001), 1)
+        XCTAssertEqual(pick(nil), 1)
+        XCTAssertEqual(pick(9.9, front: nil), 1)
+        XCTAssertEqual(pick(9.9, front: 3), 1)
+        XCTAssertEqual(pick(9.9, now: 11.1), 1)
+        XCTAssertEqual(pick(8.9), 1)
+        policy.heardBack(pid: 2)
+        XCTAssertEqual(pick(9.9), 1)
+        _ = policy.request(wid: 1530, pid: 1, now: 10, origin: origin)
+        XCTAssertEqual(pick(9.9), 1)
+    }
+
+    func testQuickReturnWhenActivationPrecedesTheNewWindowOrder() {
+        var policy = FocusIntentPolicy()
+        let finder = WindowIdentity(process: ProcessGeneration(pid: 1, generation: 1), wid: 856)
+        let windows = [w("856"), w("853", focusOrder: 1), w("857", focusOrder: 2)]
+        func pick(_ pid: pid_t?, _ list: [SelectionWindow], now: TimeInterval = 0.048) -> String? {
+            var input = inputs(list: list, userPickedSelection: false)
+            input.previousWindowWhileConfirming = policy.returnWindow(frontPid: pid, now: now).map { String($0.wid) }
+            return SelectionResolver.initialPickIndex(input).map { list[$0].id }
+        }
+        _ = policy.request(wid: 857, pid: 2, now: 0, origin: finder)
+        XCTAssertEqual(pick(1, windows), "853")
+        XCTAssertEqual(pick(nil, windows), "853")
+        XCTAssertEqual(pick(3, windows), "853")
+        XCTAssertEqual(pick(2, windows), "856")
+        policy.heardBack(pid: 2)
+        XCTAssertEqual(pick(2, windows), "856")
+        XCTAssertEqual(pick(2, [w("857"), w("856"), w("853")]), "856")
+        XCTAssertEqual(pick(2, [w("857"), w("900"), w("856")]), "900")
+        XCTAssertEqual(pick(2, [w("856", visible: false), w("857"), w("900")]), "900")
+        XCTAssertEqual(pick(2, windows, now: 1.1), "853")
+        _ = policy.request(wid: 858, pid: 1, now: 0.05, origin: finder)
+        XCTAssertEqual(pick(1, windows, now: 0.1), "853")
+        XCTAssertEqual(pick(2, windows, now: 0.1), "853")
+        policy.supersede()
+        XCTAssertNil(policy.returnWindow(frontPid: 1, now: 0.1))
+    }
+
+    func testTwoQuickSwitchesAfterAnOverviewPickReportedBeforeActivation() throws {
+        for settledBeforeActivation in [false, true] {
+            var driver = AttentionDriver()
+            var front: pid_t = 1
+            var overview = (episode: UInt64(0), isVisible: false)
+            let finder: UInt32 = 156, remote: UInt32 = 147, picked: UInt32 = 157
+            let app: pid_t = 2
+            let ctx = AttentionDriver.Context(generation: { ProcessGeneration(pid: $0, generation: 1) },
+                representativeOf: { $0 }, frontmostPid: { front },
+                selectionSnapshot: { overview }, onOtherSpace: { $0 == remote })
+            var state = TrackedWindowState()
+            state.visibleSpaces = [1]
+            state.currentSpaceId = 1
+            state.windows = [picked, remote, finder].enumerated().map { rank, wid in
+                TrackedWindow(id: String(wid), wid: wid, pid: wid == finder ? 1 : app,
+                    spaceIds: [wid == remote ? 14 : 1], lastFocusOrder: rank, creationOrder: rank)
+            }
+            func apply(_ outcome: AttentionDriver.Outcome) {
+                guard let wid = outcome.wid else { return }
+                state.now += 1
+                _ = WindowEventReducer.reduce(&state, .attentionCommitted(wid: wid, observed: outcome.observedWid ?? wid, at: state.now))
+            }
+            func shortcut() -> UInt32? {
+                let list = state.windows.sorted { $0.lastFocusOrder < $1.lastFocusOrder }
+                var input = inputs(list: list.map { w($0.id, focusOrder: $0.lastFocusOrder) })
+                input.previousWindowWhileConfirming = driver.previousWindowWhileConfirming.map { String($0.wid) }
+                return SelectionResolver.initialPickIndex(input).flatMap { list[$0].wid }
+            }
+            apply(driver.decide(.appActivated(pid: app, now: 0), context: ctx))
+            apply(driver.decide(.axFocusedWindowRead(pid: app, wid: remote, viaActivationRead: false), context: ctx))
+            apply(driver.decide(.appActivated(pid: 1, now: 0), context: ctx))
+            apply(driver.decide(.axFocusedWindowRead(pid: 1, wid: finder, viaActivationRead: false), context: ctx))
+            overview = (1, true)
+            let offer = try XCTUnwrap(driver.offerSemantic(pid: app, wid: picked, context: ctx))
+            if settledBeforeActivation {
+                XCTAssertNil(driver.decideSemantic(offer, context: ctx).wid)
+                let repeated = try XCTUnwrap(driver.offerSemantic(pid: app, wid: picked, context: ctx))
+                XCTAssertNil(driver.decideSemantic(repeated, context: ctx).wid)
+            }
+            XCTAssertEqual(driver.attention.visibleFront?.wid, finder)
+            front = app
+            apply(driver.decide(.appActivated(pid: app, now: 1), context: ctx))
+            if !settledBeforeActivation { XCTAssertNil(driver.decideSemantic(offer, context: ctx).wid) }
+            overview.isVisible = false
+            apply(driver.overviewEnded(context: ctx))
+            XCTAssertEqual(shortcut(), finder)
+            front = 1
+            apply(driver.decide(.appActivated(pid: front, now: 2), context: ctx))
+            apply(driver.decide(.axFocusedWindowRead(pid: front, wid: finder, viaActivationRead: false), context: ctx))
+            XCTAssertEqual(shortcut(), picked)
+        }
+    }
+
     /// A4. Edge case at Windows.swift:204 — both top windows minimized, pick index 0 instead
     /// of cycling. Behavior preserved from original (#5665 doesn't touch this).
     func testInitialPickTopTwoMinimized() {

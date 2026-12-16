@@ -15,6 +15,53 @@ final class WindowSurfaceInventoryTests: XCTestCase {
         replace([])
     }
 
+    func testOwnedDecorationsAreExcludedWhileTitledWindowsAndPanelsRemainDestinations() {
+        _ = NSApplication.shared
+        let frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let settings = NSWindow(contentRect: frame, styleMask: .titled, backing: .buffered, defer: false)
+        let about = NSPanel(contentRect: frame, styleMask: .titled, backing: .buffered, defer: false)
+        let preview = SwitcherDecorationWindow(contentRect: frame, styleMask: .titled, backing: .buffered, defer: false)
+        let popover = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        for window in [settings, about, preview, popover] {
+            let row = raw(CGWindowID(window.windowNumber), pid: getpid())
+            XCTAssertEqual(LocalWindowTracking.isAuxiliary(row.wid, pid: nil), window === preview)
+            XCTAssertEqual(LocalWindowTracking.isAuxiliary(row), window === preview)
+            XCTAssertEqual(LocalWindowTracking.isTransient(window), window === preview || window === popover)
+        }
+        let sameNumberDifferentProcess = raw(CGWindowID(preview.windowNumber), pid: getpid() + 1)
+        XCTAssertFalse(LocalWindowTracking.isAuxiliary(sameNumberDifferentProcess))
+        XCTAssertNil(LocalWindowTracking.localWindow(sameNumberDifferentProcess.wid, pid: sameNumberDifferentProcess.pid))
+    }
+
+    func testLaunchDiscoveryWaitsForTheRestOfAPartiallyCompletedInventory() {
+        replace([raw(1, pid: 10), raw(2, pid: 20), raw(3, pid: 20)])
+        WindowSurfaceInventory.beginAcquisitions([1, 2, 3])
+        WindowSurfaceInventory.finishAcquisition(1)
+        XCTAssertTrue(WindowSurfaceInventory.isDiscoveryPending, "TextEdit arriving must not open the first frame before Finder")
+        WindowSurfaceInventory.finishAcquisition(2)
+        XCTAssertTrue(WindowSurfaceInventory.isDiscoveryPending, "A second window can still be awaiting its description")
+        WindowSurfaceInventory.finishAcquisition(3)
+        XCTAssertFalse(WindowSurfaceInventory.isDiscoveryPending, "A completed inventory must not delay a later first summon")
+    }
+
+    func testDisappearingWindowsAndExitingAppsReleasePendingDiscovery() {
+        replace([raw(1, pid: 10), raw(2, pid: 20), raw(3, pid: 30)])
+        WindowSurfaceInventory.beginAcquisitions([1, 2, 3])
+        WindowSurfaceInventory.remove(1)
+        WindowSurfaceInventory.remove(pid: 20)
+        XCTAssertTrue(WindowSurfaceInventory.isDiscoveryPending)
+        replace([])
+        XCTAssertFalse(WindowSurfaceInventory.isDiscoveryPending)
+    }
+
+    func testRepeatedAcquisitionRequestsDoNotKeepAResolvedWindowPending() {
+        replace([raw(1)])
+        WindowSurfaceInventory.beginAcquisitions([1])
+        WindowSurfaceInventory.beginAcquisitions([1])
+        WindowSurfaceInventory.finishAcquisition(1)
+        XCTAssertFalse(WindowSurfaceInventory.isDiscoveryPending)
+    }
+
     func testChildAndSheetResolveToDocumentRoot() {
         replace([raw(1), raw(2, parent: 1), raw(3, parent: 2)])
         XCTAssertEqual(WindowSurfaceInventory.representativeWid(3), 1)

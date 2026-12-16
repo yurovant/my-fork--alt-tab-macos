@@ -127,6 +127,9 @@ extension AXUIElement {
             let value = array[index]
             switch key {
             case kAXTitleAttribute: result.title = castSafely(value)
+            case kAXDescriptionAttribute: result.description = castSafely(value)
+            case kAXIdentifierAttribute: result.identifier = castSafely(value)
+            case kAXVisibleRowsAttribute: result.visibleRows = castSafely(value)
             case kAXRoleAttribute: result.role = castSafely(value)
             case kAXSubroleAttribute: result.subrole = castSafely(value)
             case kAXStatusLabelAttribute: result.statusLabel = castSafely(value)
@@ -235,7 +238,8 @@ extension AXUIElement {
     /// nothing on any of them, because a long-lived Finder keeps its window elements at ids the first 250ms
     /// never reaches — the same scan adopted 57 in an earlier run where they happened to sit lower.
     @discardableResult
-    private static func bruteForceElements(_ pid: pid_t, from startId: AXUIElementID = 0,
+    private static func bruteForceElements(_ pid: pid_t, from startId: AXUIElementID = 0, preferred: [AXUIElementID] = [],
+                                           budgetMs: Double = AxTraversalPolicy.budgetMs,
                                            _ inspect: (AXUIElement, () -> Bool) -> Bool) -> AXUIElementID {
         // 20 bytes: pid (4) + 0 (4) + magic 0x636f636f "coco" (4) + AXUIElementID (8); byte order matters.
         // ONE mutable CFData for the whole sweep, with only the id field rewritten in place. Building a fresh
@@ -254,7 +258,7 @@ extension AXUIElement {
         var magic = Int32(0x636f636f)
         memcpy(bytes + 8, &magic, 4)
         let timer = LightweightTimer()
-        return AxTraversalPolicy.scan(from: startId, elapsedMs: { timer.elapsedMilliseconds }, candidate: { id in
+        return AxTraversalPolicy.scan(from: startId, preferred: preferred, budget: budgetMs, elapsedMs: { timer.elapsedMilliseconds }, candidate: { id in
             var idField = id
             memcpy(bytes + 12, &idField, 8)
             return _AXUIElementCreateWithRemoteToken(remoteToken)?.takeRetainedValue()
@@ -292,30 +296,43 @@ extension AXUIElement {
         windowsByBruteForce(pid, [wid])[wid]
     }
 
-    /// Find untracked standard windows whose title is one of `titles` — the only way to reach an INACTIVE OS
-    /// TAB's window, which is absent from every CGS list (so normal discovery misses it) yet still reachable
-    /// through the remote token. A tracked window's child elements resolve to its (excluded) wid, so they're
-    /// skipped before the subrole read; only untracked wids pay for it. Returns each match's wid + element +
-    /// title; stops once `titles.count` are found.
-    /// `from` / the returned `nextId` let successive attempts RESUME: this scan is retried per app (see
-    /// `InactiveTabScanPolicy`), and restarting at 0 each time re-inspected the same ids that had already
-    /// failed, so no number of retries could ever reach a long-lived app's windows. The caller owns the cursor.
-    static func untrackedWindowsByBruteForce(_ pid: pid_t, excluding: Set<CGWindowID>, matching titles: [String],
-                                             from startId: AXUIElementID = 0)
-                                             -> (found: [(CGWindowID, AXUIElement, String)], nextId: AXUIElementID) {
+    /// Inactive OS tabs are absent from every CGS list. Their standard window elements are still reachable
+    /// by remote token. A title identifies a candidate; the caller checks its physical window before it counts.
+    static func discoverInactiveTabs(_ pid: pid_t, excluding: Set<CGWindowID>, titles: [String], from startId: AXUIElementID,
+                                     preferred: [AXUIElementID], budgetMs: Double, adopt: (WsRawWindow, AXUIElement, String) -> Bool)
+                                     -> (adopted: Int, nextId: AXUIElementID) {
+        let timer = LightweightTimer()
         var seen = Set<CGWindowID>()
-        var result = [(CGWindowID, AXUIElement, String)]()
-        let titleSet = Set(titles)
-        let nextId = bruteForceElements(pid, from: startId) { candidate, mayStartIpc in
-            guard mayStartIpc(), let wid = try? candidate.cgWindowId(), wid != 0,
-                  !excluding.contains(wid), !seen.contains(wid), mayStartIpc(),
-                  let a = try? candidate.attributes([kAXSubroleAttribute, kAXTitleAttribute]),
-                  a.subrole == kAXStandardWindowSubrole, let title = a.title, titleSet.contains(title) else { return false }
+        var missing = MissingTabTitles(titles)
+        func candidate(_ element: AXUIElement, _ mayStartIpc: () -> Bool) -> (CGWindowID, AXUIElement, String)? {
+            guard let wid = InactiveTabScanPolicy.read(mayStartIpc, { try element.cgWindowId() }),
+                  wid != 0, !excluding.contains(wid), !seen.contains(wid),
+                  let a = InactiveTabScanPolicy.read(mayStartIpc, { try element.attributes([kAXSubroleAttribute, kAXTitleAttribute]) }),
+                  a.subrole == kAXStandardWindowSubrole, let title = a.title, missing.needs(title) else { return nil }
             seen.insert(wid)
-            result.append((wid, candidate, title))
-            return result.count >= titles.count
+            return (wid, element, title)
         }
-        return (result, nextId)
+        if !preferred.isEmpty {
+            var hints = [(CGWindowID, AXUIElement, String)]()
+            var requested = missing
+            _ = bruteForceElements(pid, from: .max, preferred: preferred, budgetMs: budgetMs) { element, mayStartIpc in
+                guard let hint = candidate(element, mayStartIpc) else { return false }
+                hints.append(hint)
+                return requested.consider(hint.2) { true }
+            }
+            if missing.confirmHints(hints, mayStart: { timer.elapsedMilliseconds < budgetMs }, query: { ids in
+                Dictionary(uniqueKeysWithValues: WindowServerQuery.query(ids).map { ($0.wid, $0) })
+            }, adopt: adopt) { return (missing.adopted, startId) }
+            guard timer.elapsedMilliseconds < budgetMs else { return (missing.adopted, startId) }
+        }
+        let nextId = bruteForceElements(pid, from: startId, budgetMs: budgetMs - timer.elapsedMilliseconds) { element, mayStartIpc in
+            guard let (wid, _, title) = candidate(element, mayStartIpc) else { return false }
+            return missing.consider(title) {
+                guard mayStartIpc(), let raw = WindowServerQuery.query([wid]).first else { return false }
+                return adopt(raw, element, title)
+            }
+        }
+        return (missing.adopted, nextId)
     }
 }
 
@@ -397,6 +414,9 @@ extension AXUIElement {
 typealias AXUIElementID = UInt64
 
 struct AXAttributes {
+    var identifier: String?
+    var description: String?
+    var visibleRows: [AXUIElement]?
     var title: String?
     var role: String?
     var subrole: String?

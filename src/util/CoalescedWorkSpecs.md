@@ -4,18 +4,22 @@ Main-thread scheduling adapters with injectable clocks and queues for determinis
 
 ## RepaintCoalescer
 
-A scheduled repaint owns its pending slot until its block runs, even if its deadline has passed. Requests
-before execution merge into that repaint. The slot is released before painting so reentrant requests can
-schedule the next repaint. A queued repaint rechecks the quiet period when it runs; rearming preserves
-ownership of the slot. Timing constants and cost limits are in `SchedulingPolicySpecs.md`.
+Each switcher session owns one reschedulable main-queue timer. The first open builds the grid from the
+current model. Until that grid has been presented, input changes the target without scheduling a paint.
 
-Attention requests paint immediately, settling the default selection before modifier release can commit
-it. They invalidate any queued structural repaint using a generation token; an obsolete callback cannot
-clear a newer repaint's pending slot. Requests during the immediate paint observe its measured quiet period.
+A selection change requests the next available main turn. A catalogue change requests layout after the
+quiet period in `SchedulingPolicySpecs.md`. A further selection can paint during that quiet period without
+bringing layout forward. When both are due, layout also presents the current selection. Each delivery
+reads the latest target and releases its pending slot before calling the renderer. Requests made during
+a paint remain eligible on a later turn.
 
-`CoalescedWorkTests` covers overdue work, a 34-window burst, reentrant repainting after a slow paint,
-attention arriving during a 200ms quiet period, obsolete callbacks running before a newer repaint, and
-selection identity surviving a window removal before its scheduled repaint.
+Committed attention reconciles the catalogue and its default target immediately, then requests layout
+on the next available turn. Modifier release can use that target before AppKit runs. Closing the
+session cancels both requests. Deferred presentation callbacks check the originating session, and
+tile-specific work resolves the destination against the view currently bound to it.
+
+`CoalescedWorkTests` exercises overdue windows arriving in a burst, selection during a layout
+quiet period, combined work, reentrant requests, and a wake delivered after dismissal.
 
 ## BatchCoalescer
 
@@ -32,6 +36,9 @@ windows in the active state-read batch. A removed window is invalidated even whe
 the reducer (for example, app termination). Invalidated rows cannot update the physical inventory or the
 reducer; other rows still apply. The queued follow-up starts with a fresh eligible set, and completion clears
 that set so closed windows do not accumulate in the scheduler.
+When focus interrupts a state read, retry just the affected in-flight windows once in the next batch.
+Focus alone starts no work. Removing a window cancels its pending read too. This preserves the final
+fullscreen update when focus arrives as the Space settles, on entry and exit (QA U-06).
 Discovery batches the initial window query and follows bounded parent chains for those results.
 
 Tests cover 1,000 requests during a slow read, progress across successive saturated batches, empty

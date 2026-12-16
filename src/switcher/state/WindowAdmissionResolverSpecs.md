@@ -35,7 +35,9 @@ giving either source universal authority.
 8. A substantial, titled AXWindow root is a custom-toolkit destination. This generic rule replaces app-name
    exceptions for Steam, Wine, presentation windows and similar unconventional apps.
 9. Size is an acquisition prior, never a rejection gate: level-zero surfaces are inspected even when small,
-   substantial surfaces are inspected at every level, and exact attention bypasses the optimization.
+   substantial surfaces can be inspected on a direct event, and exact attention bypasses the size check.
+   The inventory keeps observing substantial surfaces below the normal level without querying their AX elements.
+   A subsequent inventory can acquire the same window ID once the surface rises to the normal level.
 10. A result is recomputed whenever semantic evidence is refreshed. No acceptance or rejection is permanent.
 
 ## Boundaries
@@ -55,3 +57,12 @@ focus (Raycast's palette, CoreServicesUIAgent's Gatekeeper alert) is not an app 
 When WindowServer has already named a positive process id, that id remains the application's identity even if
 `NSRunningApplication.processIdentifier` reports `-1` (briefly during lifecycle notifications, or permanently for
 Xcode's Device Hub). Discovery without either positive id is ignored.
+
+## AltTab’s own windows
+
+The switcher panel, selected-window preview, search tip, floating popover anchor and permission confetti
+are presentation surfaces. They cannot become destinations, trigger accessibility discovery for their
+parent, or hold the list open for a newly arriving tab. A sheet belonging to a regular window still
+resolves to its parent. Settings, About and other titled AltTab windows follow ordinary admission rules,
+including when they are implemented as panels. An unmarked borderless AppKit popover remains ineligible
+on attention even during the first frames when its window level is normal.

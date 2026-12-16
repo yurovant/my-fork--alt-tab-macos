@@ -7,10 +7,11 @@ import Cocoa
 /// - **the reducer's input stream** (`dispatched`), for an app activation and the `kAXFocusedWindow` reads
 ///   (the per-app seed, the bounded read on activation, and the read after AltTab's own switch);
 /// - **the app's own accessibility observer** (`axSemanticFocus`), settled per process;
-/// - **the click channel** (`directedAttention`), the type-13 tap in `WindowAttentionEvents`.
+/// - **the click channel** (`activationClick`), the type-13 tap in `WindowAttentionEvents`.
 ///
 /// A decision that arrives outside the reducer's input stream is committed back into the model here, as
-/// `.attentionCommitted`. Nothing else in the app may move the window order — see `AttentionOrderSpecs.md`.
+/// `.attentionCommitted`. This owns real-window attention; windowless entries follow confirmed process
+/// activations in `WindowEventReducer`. See `AttentionOrderSpecs.md`.
 ///
 /// Deciding is `AttentionModel`'s, translating is `AttentionDriver`'s; what lives here is the impure part:
 /// which process generation a pid currently has, the settle timer, and the commit.
@@ -19,6 +20,8 @@ class AttentionEngine {
     private static var generations = [pid_t: UInt64]()
 
     static var currentUserContext: CurrentUserContext { driver.attention.currentUserContext }
+
+    static var previousWindowWhileConfirming: WindowIdentity? { driver.previousWindowWhileConfirming }
 
     static func lastAttendedWindow(_ pid: pid_t) -> CGWindowID? {
         driver.attention.lastAttendedWindow(pid)?.wid
@@ -57,6 +60,36 @@ class AttentionEngine {
         return DispatchOutcome(attention: (target, outcome.observedWid ?? target), readPid: outcome.readPid)
     }
 
+    /// A change notification normally arrives along with the activation. An overview dismissal or an
+    /// already-settled echo can use the bounded read immediately, before the next shortcut changes focus.
+    static func readOnActivation(_ pid: pid_t, waitForNotification: Bool = true) {
+        let process = ProcessGeneration(pid: pid, generation: generation(of: pid))
+        guard driver.attention.focusedWindow[process] != nil else {
+            return WindowServerEvents.readFocusedWindowOnActivation(pid, retryWhile: {
+                driver.shouldRetryFirstRead(process) && !FocusIntents.shared.isAwaitingAnswer(from: pid)
+            })
+        }
+        guard waitForNotification else { return WindowServerEvents.readFocusedWindowOnActivation(pid) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + AttentionSettlePolicy.userSettle) {
+            guard generations[pid] == process.generation else { return }
+            if driver.shouldSendScheduledRead(process), !FocusIntents.shared.isAwaitingAnswer(from: pid) {
+                WindowServerEvents.readFocusedWindowOnActivation(pid)
+            } else {
+                TrackedWindowStateBridge.dispatch(.axFocusedWindowReadFailed(pid: pid))
+            }
+        }
+    }
+
+    static func windowOverviewEnded() {
+        let outcome = driver.overviewEnded(context: context())
+        if let pid = outcome.readPid { readOnActivation(pid, waitForNotification: false) }
+        if let wid = outcome.wid { commit(wid, observed: outcome.observedWid) }
+    }
+
+    static func spacesUpdated() {
+        if let pid = driver.spacesUpdated(context: context()) { readOnActivation(pid) }
+    }
+
     /// Which channel named the window, for telemetry. The reducer's vocabulary says where an input came from,
     /// and that is exactly what a disagreement has to be attributable to — recording every one of them as
     /// `accessibility` would make an activation and an app's own answer indistinguishable in a capture.
@@ -67,8 +100,7 @@ class AttentionEngine {
         }
     }
 
-    /// Commit an attention decision that did not arrive as a reducer input — a click, or an app answering
-    /// through its own AX observer.
+    /// Commit an AX answer delivered outside the reducer dispatch.
     private static func commit(_ wid: CGWindowID?, observed: CGWindowID? = nil) {
         guard let wid else { return }
         Windows.promoteAttentionEvidence(observed ?? wid)
@@ -102,7 +134,7 @@ class AttentionEngine {
 
     // MARK: the app's own answer
 
-    /// **An app's answers are debounced per process, and only the last one commits.**
+    /// An unsolicited run of focus changes is debounced per process, and only the last one commits.
     ///
     /// An app raising all its windows really does move its key window to each of them in turn (#5974's
     /// shape, measured at 29ms apart), and the accessibility channel reports every step faithfully. Each step
@@ -111,16 +143,17 @@ class AttentionEngine {
     ///
     /// The last answer is the right one for both cases — the raise ends where it started, a genuine switch
     /// ends on the new window — so waiting for the run to stop is enough, and nothing has to be guessed in
-    /// advance and taken back. A recent hardware event identifies user navigation and keeps the measured
-    /// 60ms wait; answers with no recent key or mouse input use 200ms, covering A-11's 150ms programmatic
-    /// sequence without adding latency to genuine switches.
-    ///
-    /// A click is NOT debounced: it names its target exactly, and it is the user's own action. Cmd+` reaches
-    /// attention only through this same accessibility channel — the tap is silent for it — and is debounced
-    /// with everything else the app says.
+    /// advance and taken back. Overview selection and input recency determine the quiet interval.
     static func axSemanticFocus(pid: pid_t, wid: CGWindowID) {
         guard let offer = driver.offerSemantic(pid: pid, wid: wid, context: context()) else { return }
-        let settle = AttentionSettlePolicy.settle(recentInputAge: recentInputAge())
+        // A rapid return switch can finish within the settle interval. The front app naming the
+        // very window the user just selected confirms this visit before the user leaves again.
+        if Applications.frontmostPid == pid && offer.requestedBy != nil {
+            settlePolicy.forget(pid: pid)
+            applySemanticFocus(offer)
+            return
+        }
+        let settle = driver.settleInterval(for: offer, recentInputAge: recentInputAge())
         let armed = settlePolicy.offer(offer, now: ProcessInfo.processInfo.systemUptime, settle: settle)
         DispatchQueue.main.asyncAfter(deadline: .now() + settle) {
             guard let target = settlePolicy.fire(pid: pid, token: armed.token) else { return }
@@ -144,11 +177,13 @@ class AttentionEngine {
         guard Windows.byWindowId[representativeWid] != nil else {
             return withRepresentedWindow(wid, pid: pid,
                 success: { applySemanticFocus(offer) }) {
+                    if let pid = driver.readAfterUnrepresentedOffer(offer, context: context()) { readOnActivation(pid) }
                     TrackingTelemetryRecorder.attentionRefused(pid: pid, wid: wid,
                         source: .accessibility, reason: "unrepresented")
                 }
         }
         let outcome = driver.decideSemantic(offer, context: context())
+        if let pid = outcome.readPid { readOnActivation(pid, waitForNotification: false) }
         // Only a COMMITTED result is attention. Writing the refused ones as attention too would leave
         // `lastAttention` reporting a window the rules had just declined, which is the opposite of what a
         // reader of that field is asking.
@@ -164,44 +199,35 @@ class AttentionEngine {
 
     // MARK: the click channel
 
-    /// A click naming its target window (subtype 9; the reactivate and Cmd+` subtypes are decoded but have
-    /// never been observed firing). It names both the app and the window at once, so it is the one input
-    /// that commits immediately, without waiting for the app to speak. Field 40 has public target-pid
-    /// semantics; matching it against a tracked window's cached owner makes the private wid field fail
-    /// closed without another WindowServer call.
-    static func directedAttention(_ kind: DirectedAttentionKind, pid: pid_t, wid: CGWindowID, subtype: Int) {
-        TrackingTelemetryRecorder.sessionTapEvent(subtype: subtype, pid: pid, wid: wid, decoded: true)
-        guard Windows.byWindowId[wid] != nil else {
-            return withRepresentedWindow(wid, pid: pid, success: {
-                applyDirectedAttention(kind, pid: pid, wid: wid)
-            }) {
-                TrackingTelemetryRecorder.attentionRefused(pid: pid, wid: wid,
-                    source: .annotatedSession, reason: "unrepresented")
-            }
-        }
-        applyDirectedAttention(kind, pid: pid, wid: wid)
-    }
-
-    private static func applyDirectedAttention(_ kind: DirectedAttentionKind, pid: pid_t, wid: CGWindowID) {
-        let representativeWid = WindowSurfaceInventory.representativeWid(wid)
-        guard let window = Windows.byWindowId[representativeWid] else {
-            return TrackingTelemetryRecorder.attentionRefused(pid: pid, wid: wid,
-                source: .annotatedSession, reason: "unrepresented")
-        }
-        guard window.application.pid == pid else {
+    static func activationClick(pid: pid_t, wid: CGWindowID) {
+        let representative = WindowSurfaceInventory.representativeWid(wid)
+        if let window = Windows.byWindowId[representative], window.application.pid != pid {
             return TrackingTelemetryRecorder.attentionRefused(pid: pid, wid: wid,
                 source: .annotatedSession, reason: "pidMismatch")
         }
-        Windows.promoteAttentionEvidence(wid)
-        let outcome = driver.decideDirected(pid: pid, wid: wid, context: context())
-        guard let target = outcome.wid else {
-            return TrackingTelemetryRecorder.attentionRefused(pid: pid, wid: wid, source: .annotatedSession,
-                reason: outcome.reason)
+        guard let click = driver.activationClick(pid, wid: wid, context: context()) else { return }
+        // Allow one AX timeout interval from the click before paying for a physical snapshot.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard driver.needsOrderCheck(click) else { return }
+            CGSCallScheduler.run {
+                let first = CGWindow.windows(.optionOnScreenOnly).first { $0.layer() == 0 && $0.ownerPID() == pid }?.id()
+                DispatchQueue.main.async {
+                    driver.observedOrder(click, first: FocusIntents.shared.isAwaitingAnswer(from: pid) ? nil : first)
+                    guard driver.raisedWindow == click.window, SwitcherSession.current != nil else { return }
+                    App.refreshOpenUiAfterExternalEvent([], immediately: true)
+                }
+            }
         }
-        TrackingTelemetryRecorder.attentionCommitted(pid: pid, wid: target,
-            processGeneration: generations[pid], source: .annotatedSession,
-            reason: kind == .commandBacktick ? "type13cycle" : "type13click", status: outcome.reason)
-        commit(target, observed: outcome.observedWid)
+    }
+
+    /// The switcher can reflect a verified raise while AX is silent. The tracked rank,
+    /// focus timestamp and application focus remain available unchanged when the visit ends.
+    static func switcherOrder(_ window: Window) -> Int {
+        let rank = window.lastFocusOrder
+        guard let raised = driver.raisedWindow, let first = Windows.byWindowId[raised.wid],
+              first.application.pid == raised.process.pid, Applications.frontmostPid == raised.process.pid,
+              !first.isMinimized, !first.isHidden, !first.isTabbed else { return rank }
+        return AttentionDriver.switcherOrder(rank, raisedRank: first.lastFocusOrder)
     }
 
     /// Attention can beat discovery by several milliseconds. Hold the decision until the WindowServer row has
@@ -217,6 +243,7 @@ class AttentionEngine {
     private static func withRepresentedWindow(_ wid: CGWindowID, pid: pid_t,
                                               success: @escaping () -> Void,
                                               failure: @escaping () -> Void) {
+        guard !LocalWindowTracking.isAuxiliary(wid, pid: pid) else { return failure() }
         let knownRepresentative = WindowSurfaceInventory.representativeWid(wid)
         guard Windows.byWindowId[knownRepresentative] == nil else { return success() }
         let process = ProcessGeneration(pid: pid, generation: generation(of: pid))
@@ -229,7 +256,9 @@ class AttentionEngine {
         CGSCallScheduler.run {
             guard let observed = WindowServerQuery.query([wid]).first else {
                 return DispatchQueue.main.async {
-                    representationWaiters.removeValue(forKey: wid)?.forEach { $0.failure() }
+                    representationWaiters.removeValue(forKey: wid)?.forEach {
+                        if generations[$0.process.pid] == $0.process.generation { $0.failure() }
+                    }
                 }
             }
             var rows = [observed]
@@ -278,6 +307,18 @@ class AttentionEngine {
                     ?? physicalRepresentative
             },
             frontmostPid: { Applications.frontmostPid },
-            answerPending: { FocusIntents.shared.isAwaitingAnswer(from: $0) })
+            awaitedGeneration: FocusIntents.shared.awaitedGeneration,
+            selectionSnapshot: MissionControl.selectionSnapshot,
+            hasOtherWindow: { known in
+                Windows.list.contains {
+                    $0.application.pid == known.process.pid && $0.cgWindowId != nil && $0.cgWindowId != known.wid
+                }
+            },
+            onOtherSpace: { wid in
+                guard let window = Windows.byWindowId[wid], !window.tracked.spaceIsBorrowed,
+                      case let .known(ids) = window.tracked.spaceMembershipObservation,
+                      !ids.isEmpty, !Spaces.visibleSpaces.isEmpty else { return false }
+                return !ids.contains(where: Spaces.visibleSpaces.contains)
+            })
     }
 }

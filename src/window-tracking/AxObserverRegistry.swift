@@ -163,9 +163,7 @@ class AxObserverRegistry {
         var sourceInstalled = false
     }
 
-    /// AltTab's own process is excluded: a same-process AX read runs AppKit on the CALLING thread, and this
-    /// provider's whole point is to do that work off-main. `AXUIElement.onCorrectThread` exists for the reads
-    /// we cannot avoid; an observer we can simply not create.
+    /// AppKit supplies owned window changes through NativeWindowSource.
     func processStarted(_ pid: pid_t) {
         guard pid != AXUIElement.currentProcessPid else { return }
         let process = ProcessGeneration(pid: pid, generation: AttentionEngine.generation(of: pid))
@@ -228,7 +226,7 @@ class AxObserverRegistry {
     /// healthy, so a wake costs one pass over the table and a subscription attempt only where one is owed.
     func recoverAll(_ trigger: AxRecoveryTrigger) {
         onAxThread {
-            if self.health.hasGlobalPermissionFailure, AXIsProcessTrusted() {
+            if self.health.hasGlobalPermissionFailure, AccessibilityPermission.status == .granted {
                 self.restoreGlobalPermission()
                 return
             }
@@ -686,12 +684,9 @@ class AxObserverRegistry {
     /// and must not mark the whole observer unhealthy; `.apiDisabled` is global and must not be hammered per
     /// pid.
     ///
-    /// **Only OUR permission being gone is global.** Measured: several processes on a machine with
-    /// Accessibility granted still answer `kAXErrorAPIDisabled` (-25211) for their own reasons. Passing
-    /// that straight through set the provider's global-permission flag and every later subscription for
-    /// EVERY app was refused before it was attempted — 138 successful subscriptions, then silence. So the
-    /// escalation is gated on `AXIsProcessTrusted`, and an individual app's refusal is a per-pid
-    /// temporary failure like any other.
+    /// One process can return -25211 with full access granted. On macOS 27.3 the in-process
+    /// trust check can also disagree with the fresh grant (S-02, S-06). Use the same permission
+    /// state for suspension and recovery. A mistaken suspension never sees a change of grant.
     private static func error(from result: AXError) -> AxObserverError {
         switch result {
         case .notificationUnsupported: return .notificationUnsupported
@@ -699,7 +694,7 @@ class AxObserverRegistry {
         case .cannotComplete: return .cannotComplete
         case .invalidUIElement: return .invalidUIElement
         case .invalidUIElementObserver: return .invalidObserver
-        case .apiDisabled: return AXIsProcessTrusted() ? .cannotComplete : .apiDisabled
+        case .apiDisabled: return .accessDenied(hasFullAccess: AccessibilityPermission.status == .granted)
         case .illegalArgument: return .invalidArgument
         default: return .genericFailure
         }

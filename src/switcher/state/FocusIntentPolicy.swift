@@ -51,6 +51,11 @@ struct FocusOutcomePolicy {
 /// hence the repair, which re-asserts the current intent. This is that rule as a pure function; `FocusIntents`
 /// holds it behind a lock and `Window.focus()` does the actual calls.
 struct FocusIntentPolicy {
+    static func returningToSibling(_ wid: CGWindowID, _ pid: pid_t, frontPid: pid_t?, focusedWid: CGWindowID?) -> Bool {
+        guard let frontPid, let focusedWid else { return false }
+        return frontPid != pid && focusedWid != wid
+    }
+
     /// The process-wide AX messaging timeout (`AXUIElement.globalMessagingTimeoutInSeconds`), which is the
     /// longest a stale operation can plausibly have been blocked. Past it, the front the user is looking at is
     /// more likely one they chose than one AltTab owes them.
@@ -61,6 +66,7 @@ struct FocusIntentPolicy {
         let wid: CGWindowID
         let pid: pid_t
         let at: TimeInterval
+        let origin: WindowIdentity?
     }
 
     private var nextGeneration = UInt64(1)
@@ -80,13 +86,24 @@ struct FocusIntentPolicy {
     private var repairedAt: TimeInterval?
 
     /// A focus was asked for. It supersedes whatever was pending.
-    mutating func request(wid: CGWindowID, pid: pid_t, now: TimeInterval) -> FocusGeneration {
+    mutating func request(wid: CGWindowID, pid: pid_t, now: TimeInterval, origin: WindowIdentity? = nil) -> FocusGeneration {
         let generation = FocusGeneration(rawValue: nextGeneration)
         nextGeneration += 1
-        current = Intent(generation: generation, wid: wid, pid: pid, at: now)
+        current = Intent(generation: generation, wid: wid, pid: pid, at: now, origin: origin)
         awaited = current
         repairedAt = nil
         return generation
+    }
+
+    func returnWindow(frontPid: pid_t?, now: TimeInterval, pressedAt: TimeInterval? = nil) -> WindowIdentity? {
+        guard let current, now - current.at <= Self.repairHorizon,
+              let origin = current.origin, origin.process.pid != current.pid else { return nil }
+        // A second press already queued before we asked for focus cannot be a retry after a refusal.
+        if current.pid != frontPid {
+            guard origin.process.pid == frontPid, awaited == current,
+                  let pressedAt, pressedAt < current.at, now - pressedAt < Self.repairHorizon else { return nil }
+        }
+        return origin
     }
 
     /// The app answered where focus landed. Only the app the pending switch aimed at can answer for it, so a
@@ -101,6 +118,11 @@ struct FocusIntentPolicy {
     func awaitedAnswer(now: TimeInterval) -> Intent? {
         guard let awaited, now - awaited.at <= Self.repairHorizon else { return nil }
         return awaited
+    }
+
+    func awaitedGeneration(from pid: pid_t, window wid: CGWindowID?, now: TimeInterval) -> FocusGeneration? {
+        guard let intent = awaitedAnswer(now: now), intent.pid == pid, wid == nil || intent.wid == wid else { return nil }
+        return intent.generation
     }
 
     /// **Is the read after a switch too early to believe?** The focus calls return before the app has moved its
@@ -176,8 +198,13 @@ class FocusIntents {
         return body(&policy)
     }
 
-    func request(wid: CGWindowID, pid: pid_t) -> FocusGeneration {
-        withPolicy { $0.request(wid: wid, pid: pid, now: ProcessInfo.processInfo.systemUptime) }
+    func request(wid: CGWindowID, pid: pid_t, origin: WindowIdentity?) -> FocusGeneration {
+        withPolicy { $0.request(wid: wid, pid: pid, now: ProcessInfo.processInfo.systemUptime, origin: origin) }
+    }
+
+    func returnWindow(frontPid: pid_t?, pressedAt: DispatchTime?) -> WindowIdentity? {
+        let press = pressedAt.map { Double($0.uptimeNanoseconds) / 1_000_000_000 }
+        return withPolicy { $0.returnWindow(frontPid: frontPid, now: ProcessInfo.processInfo.systemUptime, pressedAt: press) }
     }
 
     func supersede() {
@@ -207,7 +234,11 @@ class FocusIntents {
     /// Is AltTab still waiting to hear where its own switch into this app landed? See
     /// `FocusIntentPolicy.awaited`.
     func isAwaitingAnswer(from pid: pid_t) -> Bool {
-        withPolicy { $0.awaitedAnswer(now: ProcessInfo.processInfo.systemUptime)?.pid == pid }
+        awaitedGeneration(from: pid, window: nil) != nil
+    }
+
+    func awaitedGeneration(from pid: pid_t, window wid: CGWindowID?) -> FocusGeneration? {
+        withPolicy { $0.awaitedGeneration(from: pid, window: wid, now: ProcessInfo.processInfo.systemUptime) }
     }
 
     #if DEBUG

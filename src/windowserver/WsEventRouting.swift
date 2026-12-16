@@ -1,5 +1,60 @@
 import Cocoa
 
+struct FrontmostAppCheck {
+    final class Request {
+        let pid: pid_t
+        let window: CGWindowID
+        let previous: pid_t?
+        let started: DispatchTime
+
+        init(_ pid: pid_t, window: CGWindowID, previous: pid_t?, started: DispatchTime) {
+            self.pid = pid
+            self.window = window
+            self.previous = previous
+            self.started = started
+        }
+    }
+
+    private var pending: Request?
+    private var awaitingChange: Request?
+
+    func displayDeadline(filtersByActivation: Bool, now: DispatchTime = .now()) -> DispatchTime? {
+        guard filtersByActivation, let request = pending ?? awaitingChange else { return nil }
+        // G-13 measured 37ms from window focus to workspace activation. A background
+        // window may never become active, so bound the wait from focus, not the shortcut.
+        let deadline = request.started + .milliseconds(60)
+        return deadline > now ? deadline : nil
+    }
+
+    mutating func begin(_ pid: pid_t, current: pid_t?, window: CGWindowID, now: DispatchTime = .now()) -> Request? {
+        guard pid != current else { cancel(); return nil }
+        guard pending?.pid != pid || pending?.window != window else { return nil }
+        let request = Request(pid, window: window, previous: current, started: now)
+        awaitingChange = nil
+        pending = request
+        return request
+    }
+
+    mutating func confirm(_ request: Request, observed: pid_t?) -> Bool {
+        guard pending === request else { return false }
+        pending = nil
+        // The workspace can still name the app being left when the first focus event arrives.
+        if observed == nil || observed == request.previous { awaitingChange = request }
+        return observed == request.pid
+    }
+
+    mutating func observedChange(to pid: pid_t) -> Request? {
+        guard let request = pending ?? awaitingChange else { return nil }
+        cancel()
+        return request.pid == pid ? request : nil
+    }
+
+    mutating func cancel() {
+        pending = nil
+        awaitingChange = nil
+    }
+}
+
 /// Pure classification of WindowServer connection-notification ids into the model action each implies, and
 /// what their payload carries. The id→meaning map was established empirically on macOS 26 (registering a
 /// wide id range, then driving window lifecycle/focus/space changes) — see `WsEventRoutingSpecs.md`. Holds
@@ -49,8 +104,8 @@ enum WsEventRouting {
 }
 
 /// Ordered ingress buffer for the WindowServer notify proc. Move/resize reports only say "read the latest
-/// geometry", so repeated reports for one wid are interchangeable until a semantic edge intervenes. Focus,
-/// order, lifecycle and Space events split segments and are never coalesced or reordered.
+/// geometry". A batch retains whether any report was a resize, which bypasses move-discovery backoff.
+/// Focus, order, lifecycle and Space events split segments and are never coalesced or reordered.
 struct WsEventIngress {
     struct Event: Equatable {
         let notification: WsEventRouting.Notification
@@ -83,7 +138,9 @@ struct WsEventIngress {
         }
         let key = GeometryKey(segment: segment, wid: event.w0)
         if let index = geometryIndexes[key] {
-            events[index] = event
+            let resized = events[index].notification == .windowResized || event.notification == .windowResized
+            events[index] = Event(notification: resized ? .windowResized : .windowMoved, w0: event.w0,
+                space: event.space, widInSpace: event.widInSpace, at: event.at)
             coalescedGeometryEvents += 1
         } else {
             geometryIndexes[key] = events.count

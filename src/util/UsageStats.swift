@@ -164,7 +164,24 @@ struct UsageStats {
 }
 
 extension UsageStats {
-    static func loadTrialEvidence(_ completion: @escaping (ProJourneyEvidence) -> Void) {
+    static func loadLateReminderUsage(months: Int, now: Date, completion: @escaping (LateReminderExperiment.Usage) -> Void) {
+        writeQueue.async {
+            let timestamps = loadOnQueue("triggers")
+            let history = malformed.contains("triggers") ? nil : timestamps
+            let usage = LateReminderExperiment.Usage(months: months,
+                count: LateReminderExperiment.Usage.count(history, months: months, now: now))
+            DispatchQueue.main.async { completion(usage) }
+        }
+    }
+
+    static var trialPreferenceEvidence: ProJourneyEvidence {
+        guard LicenseManager.shared.state != .proExpired else { return ProJourneyEvidence() }
+        return ProJourneyEvidence(adoptedStyle: ProTransitionState.defaults.object(forKey: "proJourney.adoptedStyle") as? Int,
+            usedAuto: ProTransitionState.defaults.object(forKey: "proJourney.usedAuto") as? Bool)
+    }
+
+    static func loadTrialEvidence(from preferences: ProJourneyEvidence = trialPreferenceEvidence,
+                                  _ completion: @escaping (ProJourneyEvidence) -> Void) {
         guard LicenseManager.shared.state != .proExpired else { completion(ProJourneyEvidence()); return }
         #if DEBUG
         if let qaEvidence { completion(qaEvidence); return }
@@ -177,8 +194,6 @@ extension UsageStats {
         let start = LicenseManager.shared.trialStartDate
         let end = start?.addingTimeInterval(14 * 86400)
         let now = LicenseManager.shared.clock.now
-        let style = ProTransitionState.defaults.object(forKey: "proJourney.adoptedStyle") as? Int
-        let auto = ProTransitionState.defaults.object(forKey: "proJourney.usedAuto") as? Bool
         writeQueue.async {
             func count(_ key: String) -> Int? {
                 let saved = "proJourney.trialCount.\(key)"
@@ -196,8 +211,8 @@ extension UsageStats {
             let evidence = ProJourneyEvidence(
                 searches: count("searches"),
                 extraShortcuts: count("triggersExtraShortcuts"),
-                adoptedStyle: style,
-                usedAuto: auto
+                adoptedStyle: preferences.adoptedStyle,
+                usedAuto: preferences.usedAuto
             )
             DispatchQueue.main.async { completion(evidence) }
         }

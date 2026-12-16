@@ -146,6 +146,7 @@ class App {
     class AppMock {
         var tilesPanel = TilesPanelMock()
     }
+    static func previousWindowShortcutWithRepeatingKey() { ShortcutActions.execute("previousWindowShortcut") }
     static let app = AppMock()
     static let bundleIdentifier = "com.lwouis.alt-tab-macos"
 }
@@ -207,7 +208,12 @@ class ControlsTab {
 
     static func executeAction(_ action: String) {
         shortcutsActionsTriggered.append(action)
+        if let session = SwitcherSession.current, session.selectedTarget != nil {
+            if action == "previousWindowShortcut" { session.selectedTarget = "previous" }
+            if action == "nextWindowShortcut" { session.selectedTarget = "next" }
+        }
         if action.starts(with: "holdShortcut") {
+            if let target = SwitcherSession.current?.selectedTarget { focusedTargets.append(target) }
             SwitcherSession.current = nil
         }
         if action.starts(with: "nextWindowShortcut") {
@@ -220,17 +226,71 @@ class ControlsTab {
         }
     }
 
+    static var focusedTargets = [String]()
     static var shortcutsActionsTriggered: [String] = []
 }
 
 enum ShortcutActions {
-    static func execute(_ id: String) {
+    static var windowCommandTargets = [String]()
+
+    static func executeWindowCommand(_ action: WindowCommandAction, target: String, isARepeat: Bool) {
+        windowCommandTargets.append(target)
+        ControlsTab.executeAction(action.rawValue)
+    }
+
+    static func execute(_ id: String, pressedAt: DispatchTime? = nil) {
         ControlsTab.executeAction(id)
     }
 }
 
-class KeyRepeatTimer {
-    static func stopTimerForRepeatingKey(_ shortcutName: String) {
+// These OS boundaries are scoped to the production timer in the unit-test target.
+extension KeyRepeatTimer {
+    enum ProcessInfo {
+        static let processInfo = Clock()
+        final class Clock { var systemUptime: TimeInterval = 0 }
+    }
+
+    enum CGEventSource {
+        static var lastReadWasOnMain: Bool?
+        static var physicalTabDown = false
+        static var readDelay: TimeInterval = 0
+
+        static func keyState(_ source: CGEventSourceStateID, key: CGKeyCode) -> Bool {
+            lastReadWasOnMain = Thread.isMainThread
+            ProcessInfo.processInfo.systemUptime += readDelay
+            return physicalTabDown
+        }
+    }
+
+    enum BackgroundWork {
+        struct RepeatQueue { let strongUnderlyingQueue = DispatchQueue(label: "test.repeat") }
+        static let repeatingKeyQueue = RepeatQueue()
+    }
+
+    enum DispatchSource {
+        static func makeTimerSource(queue: DispatchQueue) -> TestRepeatSource { TestRepeatSource(queue: queue) }
+    }
+
+    final class TestRepeatSource {
+        let queue: DispatchQueue
+        init(queue: DispatchQueue) { self.queue = queue }
+        var handler: (() -> Void)?
+        func setEventHandler(handler: @escaping () -> Void) { self.handler = handler }
+        struct Deadline {
+            var seconds: TimeInterval
+            static func now() -> Self { Self(seconds: ProcessInfo.processInfo.systemUptime) }
+            static func + (start: Self, delay: Double) -> Self { Self(seconds: start.seconds + delay) }
+        }
+
+        var deadline: Deadline?
+        private(set) var active = false
+        func schedule(deadline: Deadline, leeway: DispatchTimeInterval) { self.deadline = deadline }
+        func resume() { active = true }
+        func suspend() { active = false }
+    }
+
+    enum CachedUserDefaults {
+        static func globalString(_ key: String) -> String? { nil }
     }
 }
 

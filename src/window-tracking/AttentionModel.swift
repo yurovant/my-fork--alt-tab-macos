@@ -2,13 +2,13 @@ import Foundation
 
 /// **Attention is two facts, not one, and they come from different places.**
 ///
-/// Which app has attention comes from `NSWorkspace` and from the click's pid. Which window inside that app
+/// Which app has attention comes from `NSWorkspace`. Which window inside that app
 /// normally comes from that app, over Accessibility. Modelled separately, a late answer from app X is only a
 /// fact about X; it cannot compete with whichever process is now in front.
 ///
-///     frontProcess                <- NSWorkspace, and the click's pid
-///     focusedWindow[process]      <- that app's own answer, the click's wid, one bounded read
-///     the visible front           == focusedWindow[frontProcess]
+///     frontProcess                <- NSWorkspace
+///     focusedWindow[process]      <- that app's own answer, one bounded read
+///     the visible front           == the app’s focused window unless its answer needs confirming
 ///
 /// The design is measured rather than reasoned: twelve focus scenarios with all four signal sources on one
 /// clock. What it settled, in the two lines
@@ -37,25 +37,20 @@ enum AttentionModel {
                 $0.value.observed.wid != wid && $0.value.target.wid != wid
             }
             return .none
-        case let .frontProcessChanged(process):
+        case let .frontProcessChanged(process, answerPending, verifyWindow):
             guard isLive(state, process) else { return .ignored(.staleGeneration) }
-            let before = state.visibleFront
+            let sameVisit = state.frontProcess == process
+            if sameVisit, state.visibleFront != nil, !answerPending { return .none }
+            let needsConfirmation = verifyWindow || (sameVisit && state.awaitingWindow)
             state.frontProcess = process
-            state.awaitingAnswer.remove(process)
-            // R6, one bounded read, one trigger. An app activation names NO window from any source when the
-            // app's focused window did not change — measured, and it is the one hole nothing else fills.
-            guard let fact = state.focusedWindow[process] else { return .readFocusedWindow(process) }
-            guard fact.target != before else { return .none }
-            return .front(fact.target)
-        case let .frontProcessChangedAwaitingAnswer(process):
-            // R7, an answer already on its way beats the one already here. The app's stored fact is its
-            // answer from BEFORE the switch, so fronting it here walks the window the user is leaving to the
-            // top of the order and leaves it one tile from the next summon's default pick. No read either:
-            // the one that will answer this is already out.
-            guard isLive(state, process) else { return .ignored(.staleGeneration) }
-            state.frontProcess = process
-            state.awaitingAnswer.insert(process)
-            return .none
+            // A plain Cmd+Tab can leave the app's focused-window property unchanged and emit no window
+            // notification. Reuse its reported value unless another observation calls it into question.
+            if !answerPending, !needsConfirmation, let fact = state.focusedWindow[process] {
+                state.awaitingWindow = false
+                return .front(fact.target)
+            }
+            state.awaitingWindow = true
+            return answerPending ? .none : .readFocusedWindow(process)
         case let .named(namer, observed, representative, sequence):
             guard isLive(state, observed.process) else { return .ignored(.staleGeneration) }
             guard let target = eligible(observed, representative) else { return .ignored(.ineligible) }
@@ -68,16 +63,16 @@ enum AttentionModel {
                 return .ignored(.staleSequence)
             }
             let before = state.visibleFrontFact
-            // The activation this answers went by without moving the front, so the move is owed here even
-            // when the answer names the window the app had already stored: unmoved, the order still has the
-            // app the user LEFT on top.
-            let owesFront = state.awaitingAnswer.remove(process) != nil
+            // The app can name its window before activation, then finish settling that answer while the
+            // activation read is in flight. That read has a later issue sequence but is only a fallback.
+            if namer == .activationRead, state.frontProcess == process, before != nil { return .none }
             state.focusedWindow[process] = FocusedWindowFact(observed: observed, target: target,
                 sequence: sequence)
-            if namer.carriesTheFrontProcess { state.frontProcess = process }
             // R2, every namer writes a fact, never a command. A late answer from an app the user has already
             // left updates that app's entry and moves nothing.
-            guard state.frontProcess == process, owesFront || !repeats(before, observed, target) else {
+            guard state.frontProcess == process else { return .recorded(target) }
+            state.awaitingWindow = false
+            guard !repeats(before, observed, target) else {
                 return .recorded(target)
             }
             return .front(target)
@@ -102,7 +97,6 @@ enum AttentionModel {
 
     private static func forget(_ state: inout AttentionModelState, _ process: ProcessGeneration) {
         state.focusedWindow[process] = nil
-        state.awaitingAnswer.remove(process)
         if state.frontProcess == process { state.frontProcess = nil }
     }
 
@@ -123,9 +117,7 @@ struct AttentionModelState: Equatable {
     var liveGenerations = [Int32: ProcessGeneration]()
     var frontProcess: ProcessGeneration?
     var focusedWindow = [ProcessGeneration: FocusedWindowFact]()
-    /// Processes that took the front while an answer about their focused window was already on its way, so
-    /// the front was not moved for them. The answer owes that move, whichever window it names.
-    var awaitingAnswer = Set<ProcessGeneration>()
+    var awaitingWindow = false
 
     /// **Nil means "nobody has said", not "nothing is focused".** The decision stream is the API: a consumer
     /// moves the order when it is handed `.front`, and does nothing otherwise. Writing this value through
@@ -133,7 +125,7 @@ struct AttentionModelState: Equatable {
     /// guess the design refuses to make.
     var visibleFront: WindowIdentity? { visibleFrontFact?.target }
 
-    var visibleFrontFact: FocusedWindowFact? { frontProcess.flatMap { focusedWindow[$0] } }
+    var visibleFrontFact: FocusedWindowFact? { awaitingWindow ? nil : frontProcess.flatMap { focusedWindow[$0] } }
 
     var currentUserContext: CurrentUserContext {
         guard let frontProcess else { return .unknown }
@@ -176,17 +168,11 @@ struct FocusedWindowFact: Equatable {
     var sequence: IngressSequence
 }
 
-/// Who named the window. The click carries the front process with it, because the user's action names the app
-/// and the window in the same breath; the other two are the app talking about itself.
 enum AttentionNamer: Equatable {
-    /// the type-13 click channel — the earliest source there is, and the only one that survives a wedged app
-    case click
     /// the app's own accessibility answer about which of its windows is focused
     case app
     /// the one bounded `kAXFocusedWindow` read fired on an activation that named no window
     case activationRead
-
-    var carriesTheFrontProcess: Bool { self == .click }
 }
 
 enum AttentionModelInput: Equatable {
@@ -195,11 +181,7 @@ enum AttentionModelInput: Equatable {
     /// Lifecycle invalidation removes a cached answer; it does not name attention or move the front.
     case windowInvalidated(UInt32)
     /// `NSWorkspace` named an app. It names no window, and that is the whole point of the split.
-    case frontProcessChanged(ProcessGeneration)
-    /// The same, for the activation provoked by a switch AltTab asked for and has not heard back about. The
-    /// app's stored answer predates that switch, so it names nothing here either — and this time not even a
-    /// read, because the answer is already out.
-    case frontProcessChangedAwaitingAnswer(ProcessGeneration)
+    case frontProcessChanged(ProcessGeneration, answerPending: Bool = false, verifyWindow: Bool = false)
     case named(AttentionNamer, observed: WindowIdentity, representative: WindowIdentity?, IngressSequence)
     /// the bounded read came back with no window
     case focusedWindowUnknown(ProcessGeneration)
@@ -211,7 +193,7 @@ enum AttentionModelDecision: Equatable {
     /// a fact landed, and nothing the user can see moved: either for an app that is not in front, or naming
     /// the window that already held the front
     case recorded(WindowIdentity)
-    /// this process took the front and nobody has ever named a window for it. Fire exactly one
+    /// No window has been confirmed for this activation. Fire one
     /// `kAXFocusedWindow` read, off-main, with a 250 ms messaging timeout.
     case readFocusedWindow(ProcessGeneration)
     case ignored(AttentionIgnoreReason)

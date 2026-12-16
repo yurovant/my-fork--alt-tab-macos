@@ -12,6 +12,7 @@ class AnchoredPopover: NSPopover {
     var isWaitingForAnchor: Bool { pending != nil }
     var takesKeyboardFocus = true
     var dismissesOnEscapeAndOutsideClick = false
+    var acknowledgesUserDismissal = false
     var settleTimeout = StatusItemAnchor.settleTimeout
     private var generation = UInt64(0)
     private var pending: (() -> Bool)?
@@ -75,8 +76,8 @@ class AnchoredPopover: NSPopover {
         retryPresentation()
     }
 
-    /// A button action can arrive before the appearance animation's didShow notification.
-    /// Both acknowledge the same presentation once; cancellation before showing acknowledges nothing.
+    /// A button or dismissal can precede didShow during the appearance animation.
+    /// Only the first acknowledgement of this presentation runs the callback.
     func acknowledgePresentation() {
         guard showingGeneration == generation else { return }
         let callback = onShown
@@ -120,7 +121,7 @@ class AnchoredPopover: NSPopover {
     private func monitorDismissalEvents() {
         guard dismissesOnEscapeAndOutsideClick else { return }
         let events: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-        // The gate does not take focus, so dismissal must also work while another app is active.
+        // Nonactivating popovers need dismissal events while another app is active, including with a floating anchor.
         dismissalMonitors = [
             NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] in
                 self?.handleDismissalEvent($0, isGlobal: true)
@@ -141,6 +142,11 @@ class AnchoredPopover: NSPopover {
             if !isGlobal, let window = contentViewController?.view.window, event.window === window { return }
         default: return
         }
+        dismissByUser()
+    }
+
+    func dismissByUser() {
+        if acknowledgesUserDismissal && isShown { acknowledgePresentation() }
         close()
     }
 
@@ -192,7 +198,7 @@ class AnchoredPopover: NSPopover {
     }
 
     private static func makeFloatingAnchor() -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: false)
+        let window = SwitcherDecorationWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.isOpaque = false
         window.backgroundColor = .clear

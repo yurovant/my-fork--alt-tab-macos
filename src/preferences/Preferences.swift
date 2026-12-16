@@ -33,7 +33,7 @@ class Preferences {
             "fadeOutAnimation": "false",
             "previewFadeInAnimation": "true",
             "startAtLogin": "true",
-            "menubarIcon": MenubarIconPreference.outlined.indexAsString,
+            "menubarIcon": MenubarIconPreference.defaultIcon.indexAsString,
             "menubarIconShown": "true",
             "language": LanguagePreference.systemDefault.indexAsString,
             "exceptions": defaultExceptions(),
@@ -532,37 +532,5 @@ class CachedUserDefaults {
 
     private static func jsonDecode<T>(_ value: String, _ type: T.Type) -> T? where T: Decodable {
         return value.data(using: .utf8).flatMap { try? JSONDecoder().decode(type, from: $0) }
-    }
-}
-
-struct ExceptionEntry: Codable {
-    var bundleIdentifier: String
-    var hide: ExceptionHidePreference
-    var ignore: ExceptionIgnorePreference
-    var windowTitleContains: [String]?
-
-    init(bundleIdentifier: String, hide: ExceptionHidePreference, ignore: ExceptionIgnorePreference, windowTitleContains: [String]? = nil) {
-        self.bundleIdentifier = bundleIdentifier
-        self.hide = hide
-        self.ignore = ignore
-        self.windowTitleContains = windowTitleContains
-    }
-
-    // Permissive decoder so we can read both the legacy single-string shape
-    // (windowTitleContains: String?) and the current array shape ([String]?). Without this,
-    // a decode failure on legacy data would cause `getThenConvertOrReset` in Preferences to
-    // wipe the entry back to defaultExceptions(), losing the user's patterns.
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.bundleIdentifier = try c.decode(String.self, forKey: .bundleIdentifier)
-        self.hide = try c.decode(ExceptionHidePreference.self, forKey: .hide)
-        self.ignore = try c.decode(ExceptionIgnorePreference.self, forKey: .ignore)
-        if let array = try? c.decode([String].self, forKey: .windowTitleContains) {
-            self.windowTitleContains = array.isEmpty ? nil : array
-        } else if let string = try? c.decode(String.self, forKey: .windowTitleContains), !string.isEmpty {
-            self.windowTitleContains = [string]
-        } else {
-            self.windowTitleContains = nil
-        }
     }
 }

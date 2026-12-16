@@ -17,6 +17,7 @@
 "Active app" = "แอปที่ทำงานอยู่";
 "Active App Only" = "เฉพาะแอปที่ใช้อยู่";
 "Active screen" = "หน้าจอที่ทำงานอยู่";
+"Add" = "เพิ่ม";
 "Add a pattern" = "เพิ่มรูปแบบ";
 "Add a running app" = "เพิ่มแอปที่กำลังทำงาน";
 "Add an app from disk" = "เพิ่มแอปจากดิสก์";
@@ -31,8 +32,10 @@
 "Allowed" = "อนุญาต";
 "Alphabetical Order" = "เรียงตามตัวอักษร";
 "AltTab crashed last time you used it. Sending a crash report will help get the issue fixed" = "AltTab ขัดข้องในการใช้งานครั้งล่าสุด การส่งรายงานการขัดข้องจะช่วยแก้ไขปัญหา";
+"AltTab doesn’t support app-specific access. Click %@" = "AltTab ไม่รองรับการจำกัดสิทธิ์เข้าถึงเฉพาะบางแอป\nคลิก %@";
 "AltTab is ready" = "AltTab พร้อมแล้ว";
 "AltTab is running without Screen Recording permissions. %@ won’t show." = "AltTab กำลังทำงานโดยไม่มีสิทธิ์การบันทึกหน้าจอ %@จะไม่แสดง";
+"AltTab needs access to all apps to switch between their windows." = "AltTab ต้องเข้าถึงแอปทั้งหมดเพื่อสลับระหว่างหน้าต่างของแอปเหล่านั้น";
 "AltTab preferences file is a symlink. macOS doesn’t support symlink for preferences. Please use a valid file instead of a symlink here:" = "ไฟล์การตั้งค่าของ AltTab เป็นลิงก์สัญลักษณ์ macOS ไม่รองรับลิงก์สัญลักษณ์สำหรับการตั้งค่า โปรดใช้ไฟล์ที่ถูกต้องแทนลิงก์สัญลักษณ์ที่นี่:";
 "AltTab preferences file isn’t writable by your account. Please fix ownership and permissions of the file here:" = "ไฟล์การตั้งค่าของ AltTab ไม่สามารถเขียนได้ด้วยบัญชีของคุณ โปรดแก้ไขเจ้าของและสิทธิ์ของไฟล์ที่นี่:";
 "AltTab Pro" = "AltTab Pro";
@@ -74,6 +77,9 @@
 "Check permissions…" = "ตรวจสอบสิทธิ์…";
 "Choose a style" = "เลือกสไตล์";
 "Choose which windows to switch between" = "เลือกว่าจะสลับระหว่างหน้าต่างใด";
+"Click %1$@ below the app list, then choose %2$@" = "คลิก %1$@ ใต้รายการแอป\nจากนั้นเลือก %2$@";
+"Click %1$@ in each section, then click %2$@" = "คลิก %1$@ ในแต่ละส่วน\nจากนั้นคลิก %2$@";
+"Click %@" = "คลิก %@";
 "Close" = "ปิด";
 "Close window" = "ปิดหน้าต่าง";
 "Conflicting shortcut" = "ทางลัดที่ขัดแย้งกัน";
@@ -95,7 +101,7 @@
 "Deactivate license on this machine" = "ปิดใช้งานสิทธิ์บนเครื่องนี้";
 "Deactivation failed" = "การปิดใช้งานล้มเหลว";
 "Deactivation was rejected by the server." = "เซิร์ฟเวอร์ปฏิเสธการปิดใช้งาน";
-"Debug tools" = "เครื่องมือแก้ไขข้อบกพร่อง";
+"Debug Logs" = "บันทึกการแก้ไขข้อบกพร่อง";
 "Device Control" = "การควบคุมอุปกรณ์";
 "Dinner" = "มื้อเย็น";
 "Disabled" = "ปิดใช้งาน";
@@ -199,6 +205,7 @@
 "Order windows by" = "เรียงหน้าต่างตาม";
 "Ordering & Grouping" = "การเรียงและการจัดกลุ่ม";
 "Overridden in Shortcut:" = "ถูกแทนที่ในทางลัด:";
+"Override System Protections" = "แทนที่การปกป้องของระบบ";
 "Paste your license key:" = "วางคีย์สิทธิ์ใช้งานของคุณ:";
 "Photos" = "รูปภาพ";
 "Pick a machine to deactivate so you can activate here." = "เลือกเครื่องที่จะปิดใช้งานเพื่อให้คุณสามารถเปิดใช้งานที่นี่ได้";
@@ -240,6 +247,8 @@
 "Search — find a window by typing" = "ค้นหา — ค้นหาหน้าต่างด้วยการพิมพ์";
 "Searches started during your trial: %@" = "จำนวนการค้นหาที่เริ่มระหว่างทดลองใช้: %@";
 "See your windows in a compact list" = "ดูหน้าต่างของคุณในรายการแบบกะทัดรัด";
+"Select %1$@ then click %2$@" = "เลือก %1$@ แล้วคลิก %2$@";
+"Select %1$@, then click %2$@ to remove its limited access" = "เลือก %1$@\nคลิก %2$@ เพื่อเอาสิทธิ์การเข้าถึงแบบจำกัดออก";
 "Select next window" = "เลือกหน้าต่างถัดไป";
 "Select previous window" = "เลือกหน้าต่างก่อนหน้า";
 "Select windows on mouse hover" = "เลือกหน้าต่างเมื่อชี้เมาส์";
@@ -269,7 +278,6 @@
 "Show only %@ windows (active app)" = "แสดงเฉพาะหน้าต่างของ %@ (แอปที่ใช้งานอยู่)";
 "Show separate window for each tab" = "แสดงหน้าต่างแยกสำหรับแต่ละแท็บ";
 "Show single window for all tabs" = "แสดงหน้าต่างเดียวสำหรับทุกแท็บ";
-"Show the search hint" = "แสดงคำแนะนำการค้นหา";
 "Show titles" = "แสดงชื่อ";
 "Show windows from applications" = "แสดงหน้าต่างจากแอปพลิเคชัน";
 "Show windows from screens" = "แสดงหน้าต่างจากหน้าจอ";
@@ -288,6 +296,7 @@
 "Switch between 3 different styles. You can customize them." = "สลับระหว่าง 3 สไตล์ที่ต่างกัน คุณสามารถปรับแต่งได้";
 "Sync with global value" = "ซิงค์กับค่าส่วนกลาง";
 "System" = "ระบบ";
+"System & App Protection Override" = "การแทนที่การปกป้องของระบบและแอป";
 "System Default" = "ค่าเริ่มต้นของระบบ";
 "That's it" = "เท่านี้เอง";
 "The application needs to restart to apply the imported settings." = "แอปพลิเคชันต้องรีสตาร์ทเพื่อนำการตั้งค่าที่นำเข้ามาใช้";
@@ -347,6 +356,7 @@
 "Window previews" = "ตัวอย่างหน้าต่าง";
 "Window Title" = "ชื่อหน้าต่าง";
 "Window title contains" = "ชื่อหน้าต่างมี";
+"Window title does not contain" = "ชื่อหน้าต่างไม่มี";
 "Windows under the cursor" = "หน้าต่างใต้เคอร์เซอร์";
 "Windows will show as app icons" = "หน้าต่างจะแสดงเป็นไอคอนแอป";
 "With Pro" = "มี Pro";
@@ -361,3 +371,16 @@
 "Your feedback will be submitted as a public GitHub issue." = "คำติชมของคุณจะถูกส่งเป็นปัญหาสาธารณะบน GitHub";
 "Your Pro trial starts when AltTab is ready" = "ช่วงทดลองใช้ Pro จะเริ่มเมื่อ AltTab พร้อมใช้งาน";
 "Your settings reset every time AltTab restarts." = "การตั้งค่าของคุณจะถูกรีเซ็ตทุกครั้งที่ AltTab เริ่มทำงานใหม่";
+
+/* Startup recovery */
+"AltTab couldn’t start." = "ไม่สามารถเริ่ม AltTab ได้";
+
+/* Startup recovery */
+"AltTab couldn’t access the keyboard or mouse. You can try again or quit AltTab." = "AltTab ไม่สามารถเข้าถึงแป้นพิมพ์หรือเมาส์ได้ คุณสามารถลองอีกครั้งหรือออกจาก AltTab";
+
+/* Startup recovery */
+"Try again" = "ลองอีกครั้ง";
+"AltTab Pro is still here" = "AltTab Pro ยังพร้อมให้คุณใช้งาน";
+"Not now" = "ไม่ใช่ตอนนี้";
+"Search, extra shortcuts and App Icons are a one-time purchase away." = "การค้นหา ปุ่มลัดเพิ่มเติม และไอคอนแอป พร้อมให้ใช้งานด้วยการซื้อเพียงครั้งเดียว";
+"You've used AltTab %@ times over the last %d months." = "คุณใช้ AltTab %1$@ ครั้งในช่วง %2$d เดือนที่ผ่านมา";

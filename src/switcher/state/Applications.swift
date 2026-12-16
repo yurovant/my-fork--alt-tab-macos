@@ -95,6 +95,9 @@ class Applications {
     }
 
     static func initialDiscovery() {
+        // WindowServer can discover an app during permission setup, before the AX runloop exists.
+        // Register those live generations now so their later focus changes are heard (OB-01).
+        list.forEach { AxObserverRegistry.shared.processStarted($0.pid) }
         addInitialRunningApplications()
         RunningApplicationsEvents.observe()
     }
@@ -134,8 +137,8 @@ class Applications {
 
     /// Refresh Space topology + per-window Space/screen membership via SkyLight, OFF the main thread, then
     /// reconcile the open switcher only if something moved. Deliberately NOT inside
-    /// `Windows.updatesBeforeShowing`, where it blocked the show (#5721): it runs ~0.25s after the show,
-    /// throttled, and first in its pass so its correction lands before the best-effort window passes.
+    /// `Windows.updatesBeforeShowing`, where it blocked the show (#5721). The panel requests this throttled
+    /// pass after frame submission. Space membership is queried first to prioritize its correction.
     /// Capture on main → query off-main → apply on main, like the other cross-thread refreshes here.
     static func syncSpacesState() {
         let mainScreenUuid = Spaces.mainScreenUuid()
@@ -250,11 +253,17 @@ class Applications {
                 let screenIsDark = ScreenLockEvents.isScreenLocked
                 var acquisitionRequests = [(raw: WsRawWindow, app: Application, situation: UInt64)]()
                 for raw in acceptedRawWindows {
+                    if raw.pid == getpid() {
+                        NativeAppWindows.synchronize(raw.wid)
+                        continue
+                    }
                     let physical = PhysicalSurface(raw)
                     guard WindowAdmissionResolver.shouldAcquireSemantics(physical) ||
                             Windows.byWindowId[raw.wid]?.admissionEvidence == .attention else { continue }
                     WindowServerEvents.subscribe(raw.wid)
                     guard let app = findOrCreate(raw.pid) else { continue }
+                    // Below the normal level even a main window is ineligible. Keep observing it in case it rises.
+                    guard physical.level >= WindowAdmissionResolver.normalLevel else { continue }
                     // tracked windows AX has described stay fresh via the WS event stream
                     // (geometry/min/fullscreen) + reviewExistingWindows (title/tabs); discovery only ACQUIRES
                     // genuinely-new windows, and ones only attention vouched for (`applyDiscoveredChain`).
@@ -286,9 +295,8 @@ class Applications {
                 // cold start: this sweep landed 34ms before the acquisition, and a summon in that gap drew
                 // Finder, Chrome, ChatGPT and TextEdit as four icon placeholders (measured live).
                 //
-                // The placeholders also DEFEATED the fix for that frame. `App.showUiOrCycleSelection` waits
-                // for the launch inventory only while `Windows.list` is empty, and four placeholders are not
-                // empty, so the panel opened immediately on them instead of taking its grace period.
+                // The first summon also waits for these pending acquisitions, even when another app's
+                // window has already arrived. A partial inventory must not bypass the launch grace.
                 //
                 // The suppression is lifted by the batch itself, in `scheduleSurfaceAcquisitions`, not by a
                 // later sweep — sweeps are event-driven, so there may not be one.
@@ -314,6 +322,7 @@ class Applications {
     /// in flight. Each unresolved wid keeps its own situation-keyed retry record; batching changes cost, not
     /// eligibility or the meaning of a failure.
     private static func scheduleSurfaceAcquisitions(_ requests: [(raw: WsRawWindow, app: Application, situation: UInt64)]) {
+        WindowSurfaceInventory.beginAcquisitions(requests.map { $0.raw.wid })
         for (pid, batch) in Dictionary(grouping: requests, by: { $0.raw.pid }) {
             guard let app = batch.first?.app else { continue }
             let rows = batch.map { $0.raw }
@@ -326,6 +335,7 @@ class Applications {
                             // Recorded against the situation the batch was ISSUED at, not the one current
                             // when its shared 250ms traversal finished.
                             noteAcquisitionFailed(request.raw.wid, pid, request.situation)
+                            WindowSurfaceInventory.finishAcquisition(request.raw.wid)
                             continue
                         }
                         failedAcquisitions[request.raw.wid] = nil
@@ -366,18 +376,20 @@ class Applications {
     static func addDiscoveredWindow(_ element: AXUIElement, _ discoveredRaw: WsRawWindow, _ app: Application,
                                     adoptedAsInactiveTab: Bool = false) {
         let wid = discoveredRaw.wid
+        guard app.pid != getpid() else { return }
         AXCallScheduler.shared.schedule(key: "wid-\(wid)-generic", context: app.debugId, pid: app.pid, scan: true) { [weak app] in
+            // Enqueued after the successful model write below, or immediately when this attempt fails.
+            // A retrying app must not retain the startup gate until its full retry budget expires.
+            defer { DispatchQueue.main.async { WindowSurfaceInventory.finishAcquisition(wid) } }
             guard let app else { return }
             guard wid != 0 else { return }
-            guard wid != TilesPanel.windowIdSnapshot else { return }
-            let isSelf = app.pid == AXUIElement.currentProcessPid
             // The WS minimized tag is distinct from the ordered-out bit, which is also cleared for closing,
             // app-hidden and other-Space windows.
             let keys = [kAXTitleAttribute, kAXSubroleAttribute, kAXRoleAttribute, kAXMainAttribute]
             let a = try element.attributes(keys, pid: app.pid)
             let semantic = SemanticSurface(title: a.title, subrole: a.subrole, role: a.role, isMain: a.isMain)
             let raw = currentRaw(discoveredRaw)
-            let tabObservation: TabGroupObservation = isSelf ? .unknown : element.tabGroupObservation(pid: app.pid)
+            let tabObservation: TabGroupObservation = element.tabGroupObservation(pid: app.pid)
             let isFullscreen = WsWindowState.isFullscreen(raw)
             // Both from the SAME WindowServer snapshot this discovery already holds. Minimized used to be an
             // AX `kAXMinimized` read in the batch above; it is a WindowServer tag now, so it cannot be
@@ -391,11 +403,11 @@ class Applications {
             // (stale old Space), and a background tab's true membership is NO Space.
             // A nil answer says nothing. Keep it distinct from a completed empty answer: discovery can use
             // the latter as Space-less evidence, while a later sync is responsible for filling an unknown.
-            let spaceMembership: SpaceMembershipObservation = (isSelf || adoptedAsInactiveTab) ? .known([])
+            let spaceMembership: SpaceMembershipObservation = adoptedAsInactiveTab ? .known([])
                 : CGSCallScheduler.windowSpaces(wid).map { .known($0) } ?? .unavailable
             DispatchQueue.main.async { [weak app] in
                 guard let app else { return }
-                // discovery always reads tabs (`isSelf` aside), so it teaches `TabReadPolicy` as much as the
+                // discovery always reads tabs, so it teaches `TabReadPolicy` as much as the
                 // review pass does — and it is what settles a brand-new app's capability on its first window
                 if case .group = tabObservation {
                     noteTabRead(wid: wid, pid: app.pid, foundTabGroup: true)
@@ -446,11 +458,23 @@ class Applications {
     }
 
     static func updateWindowStatesViaWindowServer(_ wids: [CGWindowID]) {
-        windowStateReads.request(Set(wids))
+        var external = Set<CGWindowID>()
+        for wid in wids {
+            if let window = Windows.byWindowId[wid], window.trackingSource == .native {
+                if let native = window.nativeWindow { NativeAppWindows.source.enqueue(native) }
+            } else {
+                external.insert(wid)
+            }
+        }
+        if !external.isEmpty { windowStateReads.request(external) }
     }
 
-    static func invalidateWindowStateReads(_ wids: Set<CGWindowID>) {
-        windowStateReads.invalidate(wids)
+    static func invalidateWindowStateReads(for input: ReducerInput) {
+        windowStateReads.invalidate(for: input)
+    }
+
+    static func cancelWindowStateRead(_ wid: CGWindowID) {
+        windowStateReads.cancel(wid)
     }
 
     private static func readWindowStatesViaWindowServer(_ wids: [CGWindowID], _ finish: @escaping () -> Void) {
@@ -465,7 +489,7 @@ class Applications {
             }
             DispatchQueue.main.async {
                 defer { finish() }
-                let fresh = decoded.filter { windowStateReads.accepts($0.0.wid) && Windows.byWindowId[$0.0.wid] != nil }
+                let fresh = decoded.filter { windowStateReads.accepts($0.0.wid) && $0.0.pid != getpid() && Windows.byWindowId[$0.0.wid] != nil }
                 guard !fresh.isEmpty else { return }
                 Windows.reevaluatePhysicalEvidence(fresh.map { $0.0 })
                 TrackedWindowStateBridge.dispatch(.windowServerStateRead(fresh.map { $0.1 }))
@@ -505,10 +529,10 @@ class Applications {
     static func removeIfClosedAfterOrderOut(_ window: Window) {
         // An AX destroy usually leads this surface's order-out, so consume that one correlated duplicate.
         // Delivery for another window — or an old delivery for this one — cannot disable the fallback.
-        guard let wid = window.cgWindowId,
+        guard window.trackingSource != .native, let wid = window.cgWindowId,
               AxObserverRegistry.shouldProbeAfterOrderOut(pid: window.application.pid, wid: wid,
                 at: ProcessInfo.processInfo.systemUptime) else { return }
-        removeIfClosed(window, probeLiveness: true)
+        removeIfClosed(window, trigger: .orderOut)
     }
 
     /// The per-show review could not message a window's own element (`reviewExistingWindows`). Same verdict
@@ -516,7 +540,7 @@ class Applications {
     /// destroy correlation: a corpse is precisely a window for which this review obtained no usable answer,
     /// so an earlier notification cannot make the backstop skip its independent check.
     static func confirmClosedAfterNoAnswer(_ window: Window) {
-        removeIfClosed(window, probeLiveness: true)
+        removeIfClosed(window, trigger: .unansweredReview)
     }
 
     /// Reconcile an app-side node end against an independently queried WindowServer surface. A replacement
@@ -666,20 +690,20 @@ class Applications {
         TrackedWindowStateBridge.dispatch(.axElementReconciled(wid: wid, verdict: verdict))
     }
 
-    private static func removeIfClosed(_ window: Window, probeLiveness: Bool) {
+    private enum LivenessTrigger: String { case orderOut, unansweredReview }
+
+    private static func removeIfClosed(_ window: Window, trigger: LivenessTrigger) {
         guard let axWindow = window.axUiElement, let wid = window.cgWindowId else { return }
         let pid = window.application.pid
-        // Same key for both entry points, so a destroy and the order-out that follows it 250ms later collapse
-        // into one read rather than two, and an app that rebuilds elements in a burst pays once.
+        // A review and an order-out for the same window share one scheduled read.
         AXCallScheduler.shared.schedule(key: "wid-\(wid)-liveness", pid: pid) {
-            guard probeLiveness else { return try confirmAbsentFromApp(wid: wid, pid: pid, reason: "axDestroy") }
             let result = axWindow.liveness(pid: pid)
             if result == .cannotComplete { throw AxError.appUnresponsive }
             guard result == .invalidUIElement else {
                 Logger.debug { "liveness #\(wid) result=\(result.rawValue) verdict=alive" }
                 return
             }
-            try confirmAbsentFromApp(wid: wid, pid: pid, reason: "liveness")
+            try confirmAbsentFromApp(wid: wid, pid: pid, trigger: trigger)
         }
     }
 
@@ -688,7 +712,7 @@ class Applications {
     /// Only the cheap published-windows route: the brute-force one is time-budgeted, so on an app with high
     /// AXUIElementIDs it can time out on a window that IS there and hand back the same false "closed" this
     /// guard exists to prevent.
-    private static func confirmAbsentFromApp(wid: CGWindowID, pid: pid_t, reason: String) throws {
+    private static func confirmAbsentFromApp(wid: CGWindowID, pid: pid_t, trigger: LivenessTrigger) throws {
         // A locked screen makes every app publish zero windows, so `.absent` here says "the screen is
         // locked", not "the window is gone" (measured on macOS 26: locking condemned every tracked window
         // 0.7s later, and they stayed gone until the next WindowServer rescan — #6021, which reads as the
@@ -699,7 +723,7 @@ class Applications {
         let outcome = WindowElementAcquisition.outcome(for: wid, pid: pid, route: .currentSpaceViaApplicationWindows)
         // Log all three verdicts: a capture where a window vanished needs to show whether this probe ran
         // at all and what it answered.
-        Logger.debug { "\(reason) #\(wid) verdict=\(outcome == .absent ? "DEAD" : outcome == .noAnswer ? "noAnswer" : "staleRef")" }
+        Logger.debug { "liveness #\(wid) verdict=\(outcome == .absent ? "DEAD" : outcome == .noAnswer ? "noAnswer" : "staleRef")" }
         // The app never answered, so nothing was learned. Throw rather than condemn: the scheduler retries
         // with backoff, and a window whose app is merely busy stays in the switcher. Reading silence as
         // "the app says this window is gone" is what the second opinion exists to prevent.
@@ -717,13 +741,16 @@ class Applications {
                     return ids.isEmpty || ids.contains { Spaces.visibleSpaces.contains($0) }
                 } ?? false
                 if !axQueryCoversWindow {
-                    Logger.debug { "\(reason) #\(wid) verdict=absentButOutOfScope — kept" }
+                    Logger.debug { "liveness #\(wid) verdict=absentButOutOfScope — kept" }
                     return
                 }
                 // Remember the verdict, or the inventory sweep re-acquires this very wid a beat later:
                 // CGS keeps listing it and the app can still hand back an element for it (see
                 // `widsConfirmedClosed`).
                 widsConfirmedClosed.insert(wid)
+                #if DEBUG
+                Logger.debug { "liveness removal #\(wid) source=\(trigger.rawValue)" }
+                #endif
                 TrackedWindowStateBridge.dispatch(.livenessConfirmedDead(wid: wid))
                 return
             }
@@ -777,7 +804,7 @@ class Applications {
     /// sweep applies to its candidates; the wid half is already proven by the caller, the role half is what
     /// this pays one round trip for, and only for windows that have no element at all.
     static func applyObservedElement(wid: CGWindowID, pid: pid_t, element: AXUIElement, source: String) {
-        guard let window = Windows.byWindowId[wid], window.application.pid == pid,
+        guard pid != getpid(), let window = Windows.byWindowId[wid], window.application.pid == pid,
               window.axUiElement == nil else { return }
         AXCallScheduler.shared.schedule(key: "wid-\(wid)-adopt", context: window.application.debugId, pid: pid) {
             let role = try element.attributes([kAXRoleAttribute], pid: pid).role
@@ -837,12 +864,18 @@ class Applications {
     }
 
     static func discoverWindow(_ wid: CGWindowID) {
+        guard !LocalWindowTracking.isAuxiliary(wid, pid: WindowSurfaceInventory.raw(wid)?.pid) else { return }
         discoveryReads.request([wid])
     }
 
     private static func applyDiscoveredChain(_ wid: CGWindowID, _ chain: WindowParentChain.Resolution) {
         guard let raw = chain.rows.last else { return }
         WindowSurfaceInventory.upsert(chain.rows)
+        guard !chain.rows.contains(where: LocalWindowTracking.isAuxiliary) else { return }
+        if raw.pid == getpid() {
+            NativeAppWindows.synchronize(raw.wid)
+            return
+        }
         for parent in chain.rows.dropFirst() { WindowServerEvents.subscribe(parent.wid) }
         if chain.stop != .root {
             Logger.warning { "stopped WindowServer parent chain for #\(wid) at #\(raw.wid): \(chain.stop)" }
@@ -895,145 +928,116 @@ class Applications {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25 * Double(attempt)) { discoverWindow(wid) }
     }
 
-    // ≤1 inactive-tab brute-force scan per app per 3s, a frequency cap on top of the per-situation budget below.
-    static let tabAdoptThrottler = ThrottlerWithKey(delayInMs: 3000)
-    // The last unresolved situation (untracked-tab titles + window count) we scanned for, per app, and how many
-    // FRUITLESS attempts it has spent. An inactive tab the brute-force can't resolve would otherwise re-fire the
-    // scan on every show forever, so each situation gets a small budget (`InactiveTabScanPolicy`), and the app
-    // becomes fully eligible again the moment its window set changes (a tab gets adopted, opened, or closed —
-    // any of which moves the count or the titles).
-    static var lastInactiveTabScan = [pid_t: (situation: String, attempts: Int)]()
-    // Where each app's last brute-force sweep stopped. The budget is wall-clock and the AXUIElementID space is
-    // UInt64, so one attempt covers a WINDOW of ids, not the space — restarting at 0 made every retry inspect
-    // exactly the ids that had already failed, which is why 31 scans in a row adopted nothing while an earlier
-    // run (whose windows happened to sit lower) adopted 57. Cleared on a productive scan: the ids around a
-    // successful find are the live region, so the next question starts there rather than out in the desert.
-    static var inactiveTabScanCursor = [pid_t: AXUIElementID]()
+    /// Each window asks for its own missing tabs. Repeated reads of one tab bar are throttled, while a
+    /// second window can use the unused part of the same app's AX traversal budget.
+    static func discoverInactiveTabs(_ requesterWid: CGWindowID) {
+        guard let window = Windows.byWindowId[requesterWid] else { return }
+        window.inactiveTabScan.throttle.throttleOrProceed { [weak window] in
+            guard let window, Windows.byWindowId[requesterWid] === window, !window.untrackedTabTitles.isEmpty else { return }
+            let app = window.application
+            if app.inactiveTabScans.offer(requesterWid) { drainInactiveTabScans(app) }
+        }
+    }
 
-    /// Discover an app's INACTIVE OS TABS. A tabbed window's inactive tabs are real windows, but they appear in
-    /// no CGS list, so the WindowServer-driven discovery never sees them — only the focused tab shows until the
-    /// user activates another. When an AXTabGroup names tabs we have no window for (`untrackedTitles`), the
-    /// inactive tab's accessibility element is still reachable: brute-force the app for the matching untracked
-    /// standard windows and adopt them through the normal discovery path. Throttled per app, off-main, bounded.
-    ///
-    /// The situation and the exclusion set are read INSIDE the throttled block, deliberately. The throttler runs
-    /// the leading call now and defers the next one by up to 3s, running the block captured at THAT call — so
-    /// values snapshotted out here are up to 3s stale by the time the scan uses them, which meant excluding a
-    /// set of tracked wids that no longer matched the model and recording a situation the app had already left.
-    /// An attempt should act on, and be recorded against, the facts as they are when it runs.
-    static func discoverInactiveTabs(_ app: Application, _ untrackedTitles: [String], _ requesterWid: CGWindowID) {
-        let pid = app.pid
-        // `app` is captured explicitly: the throttled block deliberately holds it for up to 3s (see
-        // above), so the scheduled block's `[weak app]` only starts mattering once this one is gone.
-        tabAdoptThrottler.throttleOrProceed(key: "\(pid)") { [app] in
-            let appWindowCount = Windows.list.reduce(0) { $1.application.pid == pid ? $0 + 1 : $0 }
-            let situation = "\(untrackedTitles.sorted().joined(separator: "\u{1}"))|\(appWindowCount)"
-            let previous = lastInactiveTabScan[pid]
-            guard InactiveTabScanPolicy.shouldScan(recordedSituation: previous?.situation,
-                                                   attempts: previous?.attempts ?? 0, situation: situation) else { return }
-            let trackedWids = Set(Windows.list.compactMap { $0.cgWindowId })
-            // ANCHOR the sweep near the app's OWN known elements instead of at id 0 — the decision that
-            // actually made this scan work (`InactiveTabScanPolicy.scanStart`). `AXUIElement.id()` reads an
-            // element's own id, so a window we already track names the band this app's windows live in.
-            let knownIds = Windows.list.filter { $0.application.pid == pid }.compactMap { $0.axUiElement?.id() }
-            let startId = InactiveTabScanPolicy.scanStart(cursor: inactiveTabScanCursor[pid],
-                                                          lowestKnownId: knownIds.min())
-            // Where this app's other windows sit, so a candidate parked on one of them can be recognised
-            // as ITS tab rather than the requester's — see `BruteForceWindowMatch.isPlausibleInactiveTab`.
-            //
-            // **Asked of the WINDOW SERVER, not of `Windows.list`.** The gate can only reject a candidate
-            // parked on another of this app's windows if it KNOWS that window, and at launch this scan
-            // routinely runs before the app's second window has been tracked: `others=[]` then waves
-            // everything through, and the tabs of a window we had not seen yet were adopted as the
-            // requester's. Two real windows ended up in ONE tab group, the second hidden inside it as a
-            // non-representative member and no longer offered at all (live 2026-08-25 — the scan logged
-            // `requester=#52149@(80,600) others=[]` and then adopted two tabs sitting at (80,80)).
-            //
-            // Read from the sweep's own inventory rather than re-asking the OS. The rows are the same
-            // decoder's output, so the frames stay in one coordinate space, and after a full sweep the
-            // inventory is a SUPERSET of the on-screen list (every app-level surface on every Space). That
-            // retires a system-wide `CGWindowListCopyWindowInfo` plus a second batched `SLSWindowQueryWindows`
-            // over everything it returned — two heavy calls per scan, and cold start fires one per tabbed app.
-            // `visibleSurfaces` answers nil before the first sweep, which is the only state where the
-            // inventory could hand back the short list that made `others=[]` dangerous; there we pay for the
-            // live call exactly as before.
-            //
-            // It can be LONG, though: a row keeps its last-known `visible` bit until a sweep refreshes it, so
-            // a window ordered out a moment ago is still in here. That is why each frame travels with its wid
-            // — `isPlausibleInactiveTab` needs it to keep a candidate from rejecting itself against its own
-            // stale row.
-            let surfaces = WindowSurfaceInventory.visibleSurfaces(pid: pid)
-            let frames = surfaces.map { rows -> (CGRect?, [(wid: CGWindowID, frame: CGRect)]) in
-                // the requester may be off-screen mid-transition, so it is looked up in the whole inventory
-                let requester = WindowSurfaceInventory.raw(requesterWid).map { CGRect(origin: $0.bounds.origin, size: .zero) }
-                return (requester, rows.filter { $0.wid != requesterWid }
-                    .map { (wid: $0.wid, frame: CGRect(origin: $0.bounds.origin, size: .zero)) })
+    private static func drainInactiveTabScans(_ app: Application) {
+        while true {
+            switch app.inactiveTabScans.next(nowMs: CACurrentMediaTime() * 1000) {
+                case .idle: return
+                case .awaitBar(let token):
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(InactiveTabScanPolicy.probeRecoveryMs)) { [weak app] in
+                        guard let app, app.inactiveTabScans.resumeAfterBarTimeout(token) else { return }
+                        drainInactiveTabScans(app)
+                    }
+                    return
+                case .wait(let seconds):
+                    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak app] in
+                        if let app { drainInactiveTabScans(app) }
+                    }
+                    return
+                case .scan(let requesterWid, let budgetMs):
+                    guard let window = Windows.byWindowId[requesterWid], window.application === app, !window.isTabbed,
+                          !window.untrackedTabTitles.isEmpty, window.tabGroupObservation != .standalone else { continue }
+                    // Snapshot when the request actually runs. A throttled tail may be three seconds old.
+                    let situation = InactiveTabScanHistory.Situation(window.untrackedTabTitles, Windows.appWindowSetVersion[app.pid] ?? 0)
+                    guard let slice = window.inactiveTabScan.history.next(for: situation, availableMs: budgetMs,
+                        tabGroup: window.tabGroupObservation.token, probeNearBar: app.inactiveTabScans.isFinder, lowestKnownId:
+                        Windows.list.lazy.filter { $0.application === app }.compactMap { $0.axUiElement?.id() }.min()) else { continue }
+                    scanInactiveTabs(app, requesterWid, window, situation, slice)
+                    return
             }
-            AXCallScheduler.shared.schedule(key: "pid-\(pid)-tabadopt", context: app.debugId, pid: pid, scan: true) { [weak app] in
+        }
+    }
+
+    private typealias TabFrames = (requester: CGRect?, others: [(wid: CGWindowID, frame: CGRect)])
+
+    /// The second real window may be on screen before AltTab tracks it. Use the surface inventory for
+    /// ownership, falling back to the live list on the scan worker before the first inventory is ready.
+    /// Keep each row's wid: a merged tab may still occupy its own stale surface row.
+    private static func tabFrames(_ rows: [WsRawWindow], _ pid: pid_t, _ requesterWid: CGWindowID, _ requester: WsRawWindow?) -> TabFrames {
+        (requester?.bounds, rows.compactMap { row in
+            guard row.pid == pid, row.wid != requesterWid, WsWindowState.isVisible(row) else { return nil }
+            return (row.wid, row.bounds)
+        })
+    }
+
+    private static func scanInactiveTabs(_ app: Application, _ requesterWid: CGWindowID, _ window: Window,
+                                         _ situation: InactiveTabScanHistory.Situation, _ slice: InactiveTabScanHistory.Slice) {
+        let pid = app.pid
+        let start = slice.start
+        let budgetMs = slice.budgetMs
+        let tabGroup = window.tabGroupObservation.token
+        let batchMatches = app.inactiveTabScans.isFinder
+        let tracked = app.inactiveTabScans.trackedIncludingStaged(Set(Windows.byWindowId.keys))
+        let cached = WindowSurfaceInventory.visibleSurfaces(pid: pid).map { rows in
+            tabFrames(rows, pid, requesterWid, WindowSurfaceInventory.raw(requesterWid))
+        }
+        AXCallScheduler.shared.schedule(key: "pid-\(pid)-tabadopt", context: app.debugId, pid: pid, scan: true) { [weak app, weak window] in
+            guard let app else { return }
+            let timer = LightweightTimer()
+            let frames = cached ?? {
+                let rows = WindowServerQuery.query(CGWindow.windows(.optionOnScreenOnly).compactMap { $0.id() })
+                return tabFrames(rows, pid, requesterWid, rows.first { $0.wid == requesterWid })
+            }()
+            Logger.debug { "inactive-tab scan pid:\(pid) from=\(start) requester=#\(requesterWid)@\(String(describing: frames.requester?.origin)) others=\(frames.others.map { "#\($0.wid)@\($0.frame.origin)" })" }
+            var matches = [(AXUIElement, WsRawWindow)]()
+            let result = AXUIElement.discoverInactiveTabs(pid, excluding: tracked, titles: situation.titles, from: start,
+                                                          preferred: slice.preferred, budgetMs: budgetMs - timer.elapsedMilliseconds) { raw, element, title in
+                let wid = raw.wid
+                guard raw.pid == pid, !WsWindowState.isVisible(raw),
+                      BruteForceWindowMatch.isPlausibleInactiveTab(candidateWid: wid, candidate: raw.bounds,
+                          requester: frames.requester, otherWindowsOfApp: frames.others) else { return false }
+                Logger.debug { "discovered inactive tab via brute-force: wid:\(wid) '\(title)' at \(raw.bounds.origin) for #\(requesterWid)" }
+                matches.append((element, raw))
+                return true
+            }
+            let elapsed = timer.elapsedMilliseconds
+            // Acquiring attributes and reading the tab bar compete with ongoing probes in Finder.
+            if !batchMatches {
+                for (element, raw) in matches { addDiscoveredWindow(element, raw, app, adoptedAsInactiveTab: true) }
+            }
+            if result.adopted == 0 {
+                Logger.debug { "inactive-tab scan for #\(requesterWid) found nothing in ids \(start)..<\(result.nextId) in \(Int(elapsed))ms" }
+            }
+            let staged = batchMatches ? matches : []
+            DispatchQueue.main.async { [weak app] in
                 guard let app else { return }
-                let (requesterFrame, otherFrames) = frames ?? {
-                    let onScreen = WindowServerQuery.query(CGWindow.windows(.optionOnScreenOnly).compactMap { $0.id() })
-                    return (onScreen.first { $0.wid == requesterWid }.map { CGRect(origin: $0.bounds.origin, size: .zero) },
-                            onScreen.filter { $0.pid == pid && $0.wid != requesterWid && WsWindowState.isVisible($0) }
-                                .map { (wid: $0.wid, frame: CGRect(origin: $0.bounds.origin, size: .zero)) })
-                }()
-                // `isPlausibleInactiveTab` waves everything through when the requester has no frame or the app
-                // has no other windows, so both inputs are logged: without them a green run cannot be told
-                // apart from a gate that is wired up but inert.
-                Logger.debug { "inactive-tab scan pid:\(pid) knownIds=\(knownIds.sorted().prefix(6)) from=\(startId) requester=#\(requesterWid)@\(requesterFrame?.origin.debugDescription ?? "nil") others=\(otherFrames.map { "#\($0.wid)@\($0.frame.origin)" })" }
-                let (found, nextId) = AXUIElement.untrackedWindowsByBruteForce(
-                    pid, excluding: trackedWids, matching: untrackedTitles, from: startId)
-                var adopted = 0
-                // The lowest id this sweep found and handed back because it belongs to ANOTHER window of
-                // this app. It is a find for that window's own sweep, so the cursor must not step over it
-                // (`InactiveTabScanPolicy.nextCursor`).
-                var deferredId: AXUIElementID?
-                for (wid, element, title) in found {
-                    guard let raw = WindowServerQuery.query([wid]).first else {
-                        Logger.debug { "inactive tab wid:\(wid) '\(title)' has no WindowServer data; skipping" }
-                        continue
+                app.inactiveTabScans.spent(elapsed)
+                for (element, raw) in staged {
+                    app.inactiveTabScans.stage(raw.wid) { [weak app] in
+                        if let app { addDiscoveredWindow(element, raw, app, adoptedAsInactiveTab: true) }
                     }
-                    // An inactive tab is BEHIND the active one, so the WindowServer does not have it on
-                    // screen. A candidate it does have on screen is a window in its own right that merely
-                    // shares a title with one of this app's tabs — which is not rare at all, because the
-                    // titles we match on are tab titles, and two Finder windows browsing the same folder
-                    // both have a tab called "lwouis". Adopting one swallowed a real, visible, FOCUSED
-                    // window into another window's group: it stopped being drawn (a non-representative
-                    // member is hidden), so the switcher silently lost a window and the default pick
-                    // landed one tile past where the user was aiming.
-                    //
-                    // Title matching cannot tell the two apart (#5785: tab titles are not window titles,
-                    // and no reliable tab->window mapping exists), so the on-screen bit is what separates
-                    // them. A missed adoption is cheap — the next scan retries — while a wrong one hides a
-                    // window the user is looking at.
-                    guard !WsWindowState.isVisible(raw) else {
-                        Logger.debug { "inactive tab candidate wid:\(wid) '\(title)' is ON SCREEN, so it is a window of its own, not a tab of this one; skipping" }
-                        continue
+                }
+                window?.inactiveTabScan.history.record(situation, adopted: result.adopted, sweptTo: result.nextId,
+                    budgetMs: budgetMs, fallbackAfterMiss: slice.resumeAfterMiss, tabGroup: tabGroup)
+                if slice.resumeAfterMiss != nil && result.adopted < situation.titles.count {
+                    app.inactiveTabScans.retryAfterProbes(requesterWid)
+                }
+                if !staged.isEmpty {
+                    for other in frames.others where other.frame == frames.requester && Windows.byWindowId[other.wid]?.tabGroupObservation.titles == nil {
+                        app.inactiveTabScans.expectBar(other.wid)
                     }
-                    guard BruteForceWindowMatch.isPlausibleInactiveTab(
-                        candidateWid: wid, candidate: raw.bounds, requester: requesterFrame,
-                        otherWindowsOfApp: otherFrames) else {
-                        if let elementId = element.id() { deferredId = min(deferredId ?? elementId, elementId) }
-                        Logger.debug { "inactive tab candidate wid:\(wid) '\(title)' sits at \(raw.bounds.origin), on another window of this app rather than on #\(requesterWid); it is that window's tab, deferring it to that window's own scan" }
-                        continue
-                    }
-                    Logger.debug { "discovered inactive tab via brute-force: wid:\(wid) '\(title)' at \(raw.bounds.origin) for #\(requesterWid)" }
-                    adopted += 1
-                    addDiscoveredWindow(element, raw, app, adoptedAsInactiveTab: true)
                 }
-                // Record the OUTCOME, not the intent: a fruitless attempt spends one of the situation's budget,
-                // a productive one spends none. Recording before the scan is what gave up forever on a single
-                // transient miss (the app's AX tree not ready yet at launch).
-                let attempts = InactiveTabScanPolicy.attemptsAfterScan(previousAttempts: previous?.attempts ?? 0,
-                    sameSituation: previous?.situation == situation, adopted: adopted)
-                let cursor = InactiveTabScanPolicy.nextCursor(adopted: adopted, deferredId: deferredId, sweptTo: nextId)
-                if adopted == 0 {
-                    Logger.debug { "inactive-tab scan found nothing (attempt \(attempts)/\(InactiveTabScanPolicy.maxAttemptsPerSituation), ids \(startId)..<\(nextId), resuming at \(cursor))" }
-                }
-                DispatchQueue.main.async {
-                    lastInactiveTabScan[pid] = (situation, attempts)
-                    inactiveTabScanCursor[pid] = cursor
-                }
+                drainInactiveTabScans(app)
             }
         }
     }
@@ -1044,6 +1048,7 @@ class Applications {
     /// Shares the "wid-N-generic" scheduler key with discovery. One read may run while the scheduler retains
     /// only the latest pending request, so backpressure follows the actual AX cost instead of a guessed delay.
     static func refreshWindowTitleAndTabs(_ axWindow: AXUIElement, _ wid: CGWindowID, _ app: Application, _ reconcileTabs: Bool = true) {
+        guard app.pid != getpid() else { return }
         // Snapshotted HERE, on main, at issue time. Recording the version the answer lands against instead
         // would mark a window up to date with a window set that changed while its read was in flight.
         let appWindowSetVersionAtRead = Windows.appWindowSetVersion[app.pid] ?? 0
@@ -1064,12 +1069,9 @@ class Applications {
         AXCallScheduler.shared.schedule(key: "wid-\(wid)-generic", context: app.debugId, pid: app.pid, scan: true) { [weak app] in
             guard let app else { return }
             guard wid != 0 else { return }
-            guard wid != TilesPanel.windowIdSnapshot else { return }
-            let isSelf = app.pid == AXUIElement.currentProcessPid
             // Skip the tab-group read when the caller says not to reconcile tabs (an order-out): an
             // ordered-out window reports its AXTabGroup inconsistently mid-transition, and order-out never
             // changes tab membership anyway. Saves the kAXChildren IPC too.
-            let readTabs = !isSelf && reconcileTabs
             let keys = [kAXTitleAttribute, kAXSubroleAttribute, kAXRoleAttribute, kAXMainAttribute]
             let a: AXAttributes
             do {
@@ -1087,11 +1089,11 @@ class Applications {
                 }
                 return
             }
-            let tabObservation: TabGroupObservation = readTabs ? axWindow.tabGroupObservation(pid: app.pid) : .unknown
+            let tabObservation: TabGroupObservation = reconcileTabs ? axWindow.tabGroupObservation(pid: app.pid) : .unknown
             let title = Window.axOrLiveWindowServerTitle(a.title, wid)
             DispatchQueue.main.async {
                 // This read HAPPENED, and "no tab group" is as much of an answer as a group.
-                if readTabs, tabObservation != .unknown {
+                if reconcileTabs, tabObservation != .unknown {
                     if case .group = tabObservation {
                         noteTabRead(wid: wid, pid: app.pid, foundTabGroup: true,
                             appWindowSetVersion: appWindowSetVersionAtRead)
@@ -1239,8 +1241,6 @@ class Applications {
             AXCallScheduler.shared.removeEntries(withPrefix: "pid-\(pid)-")
             AXCallScheduler.shared.removeUnresponsivePid(pid)
             appSawTabGroup[pid] = nil
-            lastInactiveTabScan[pid] = nil
-            inactiveTabScanCursor[pid] = nil
             Windows.forgetAppWindowSetVersion(pid)
             refusedByDiscovery[pid] = nil
             ApplicationDiscriminator.forgetProcess(pid)

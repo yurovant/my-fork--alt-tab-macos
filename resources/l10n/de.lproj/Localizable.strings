@@ -17,6 +17,7 @@
 "Active app" = "Aktive App";
 "Active App Only" = "Nur aktive App";
 "Active screen" = "Aktiver Bildschirm";
+"Add" = "Hinzufügen";
 "Add a pattern" = "Muster hinzufügen";
 "Add a running app" = "Laufende App hinzufügen";
 "Add an app from disk" = "App vom Datenträger hinzufügen";
@@ -31,8 +32,10 @@
 "Allowed" = "Erlaubt";
 "Alphabetical Order" = "Alphabetische Reihenfolge";
 "AltTab crashed last time you used it. Sending a crash report will help get the issue fixed" = "AltTab ist bei der letzten Verwendung abgestürzt. Das Senden eines Absturzberichts hilft bei der Behebung des Problems";
+"AltTab doesn’t support app-specific access. Click %@" = "AltTab unterstützt keinen auf einzelne Apps beschränkten Zugriff\nKlicke auf %@";
 "AltTab is ready" = "AltTab ist bereit";
 "AltTab is running without Screen Recording permissions. %@ won’t show." = "AltTab läuft ohne die Berechtigung für Bildschirmaufnahme. %@ werden nicht angezeigt.";
+"AltTab needs access to all apps to switch between their windows." = "AltTab benötigt Zugriff auf alle Apps, um zwischen ihren Fenstern zu wechseln.";
 "AltTab preferences file is a symlink. macOS doesn’t support symlink for preferences. Please use a valid file instead of a symlink here:" = "Die Einstellungsdatei von AltTab ist ein Symlink. macOS unterstützt keine Symlinks für Einstellungen. Bitte verwende hier eine gültige Datei statt eines Symlinks:";
 "AltTab preferences file isn’t writable by your account. Please fix ownership and permissions of the file here:" = "Die Einstellungsdatei von AltTab ist für deinen Account nicht beschreibbar. Bitte korrigiere Eigentümer und Berechtigungen der Datei hier:";
 "AltTab Pro" = "AltTab Pro";
@@ -74,6 +77,9 @@
 "Check permissions…" = "Berechtigungen prüfen…";
 "Choose a style" = "Stil wählen";
 "Choose which windows to switch between" = "Wählen Sie, zwischen welchen Fenstern Sie wechseln";
+"Click %1$@ below the app list, then choose %2$@" = "Klicke unter der App-Liste auf %1$@\nWähle dann %2$@";
+"Click %1$@ in each section, then click %2$@" = "Klicke in jedem Abschnitt auf %1$@\nKlicke dann auf %2$@";
+"Click %@" = "Klicke auf %@";
 "Close" = "Schließen";
 "Close window" = "Fenster schließen";
 "Conflicting shortcut" = "Kollidierendes Tastenkürzel";
@@ -95,7 +101,7 @@
 "Deactivate license on this machine" = "Lizenz auf diesem Computer deaktivieren";
 "Deactivation failed" = "Deaktivierung fehlgeschlagen";
 "Deactivation was rejected by the server." = "Die Deaktivierung wurde vom Server abgelehnt.";
-"Debug tools" = "Debug-Tools";
+"Debug Logs" = "Debug-Protokolle";
 "Device Control" = "Gerätesteuerung";
 "Dinner" = "Abendessen";
 "Disabled" = "Deaktiviert";
@@ -199,6 +205,7 @@
 "Order windows by" = "Fenster sortieren nach";
 "Ordering & Grouping" = "Sortierung & Gruppierung";
 "Overridden in Shortcut:" = "Überschrieben in Tastenkürzel:";
+"Override System Protections" = "Schutzfunktionen des Systems umgehen";
 "Paste your license key:" = "Lizenzschlüssel einfügen:";
 "Photos" = "Fotos";
 "Pick a machine to deactivate so you can activate here." = "Wählen Sie einen Computer zur Deaktivierung, um hier zu aktivieren.";
@@ -240,6 +247,8 @@
 "Search — find a window by typing" = "Suche — ein Fenster durch Tippen finden";
 "Searches started during your trial: %@" = "Während Ihrer Testphase gestartete Suchen: %@";
 "See your windows in a compact list" = "Fenster in einer kompakten Liste anzeigen";
+"Select %1$@ then click %2$@" = "Wähle %1$@ und klicke dann auf %2$@";
+"Select %1$@, then click %2$@ to remove its limited access" = "Wähle %1$@\nKlicke auf %2$@, um den eingeschränkten Zugriff zu entfernen";
 "Select next window" = "Nächstes Fenster auswählen";
 "Select previous window" = "Vorheriges Fenster auswählen";
 "Select windows on mouse hover" = "Fenster beim Überfahren mit der Maus auswählen";
@@ -269,7 +278,6 @@
 "Show only %@ windows (active app)" = "Nur Fenster von %@ anzeigen (aktive App)";
 "Show separate window for each tab" = "Separates Fenster für jeden Tab anzeigen";
 "Show single window for all tabs" = "Ein Fenster für alle Tabs anzeigen";
-"Show the search hint" = "Suchhinweis anzeigen";
 "Show titles" = "Titel anzeigen";
 "Show windows from applications" = "Fenster von Apps anzeigen";
 "Show windows from screens" = "Fenster von Bildschirmen anzeigen";
@@ -288,6 +296,7 @@
 "Switch between 3 different styles. You can customize them." = "Wechseln Sie zwischen 3 verschiedenen Stilen. Sie können sie anpassen.";
 "Sync with global value" = "Mit globalem Wert synchronisieren";
 "System" = "System";
+"System & App Protection Override" = "Umgehen von Schutzfunktionen für System und Apps";
 "System Default" = "Systemstandard";
 "That's it" = "Das war's";
 "The application needs to restart to apply the imported settings." = "Die App muss neu gestartet werden, um die importierten Einstellungen zu übernehmen.";
@@ -347,6 +356,7 @@
 "Window previews" = "Fenstervorschauen";
 "Window Title" = "Fenstertitel";
 "Window title contains" = "Fenstertitel enthält";
+"Window title does not contain" = "Fenstertitel enthält nicht";
 "Windows under the cursor" = "Fenster unter dem Zeiger";
 "Windows will show as app icons" = "Fenster werden als App-Symbole angezeigt";
 "With Pro" = "Mit Pro";
@@ -361,3 +371,16 @@
 "Your feedback will be submitted as a public GitHub issue." = "Ihr Feedback wird als öffentliches GitHub-Issue eingereicht.";
 "Your Pro trial starts when AltTab is ready" = "Dein Pro-Testzeitraum beginnt, sobald AltTab bereit ist";
 "Your settings reset every time AltTab restarts." = "Deine Einstellungen werden bei jedem Neustart von AltTab zurückgesetzt.";
+
+/* Startup recovery */
+"AltTab couldn’t start." = "AltTab konnte nicht gestartet werden.";
+
+/* Startup recovery */
+"AltTab couldn’t access the keyboard or mouse. You can try again or quit AltTab." = "AltTab konnte nicht auf die Tastatur oder Maus zugreifen. Du kannst es erneut versuchen oder AltTab beenden.";
+
+/* Startup recovery */
+"Try again" = "Erneut versuchen";
+"AltTab Pro is still here" = "AltTab Pro ist weiterhin für dich da";
+"Not now" = "Nicht jetzt";
+"Search, extra shortcuts and App Icons are a one-time purchase away." = "Suche, zusätzliche Kurzbefehle und App-Symbole erhältst du mit einem einmaligen Kauf.";
+"You've used AltTab %@ times over the last %d months." = "Du hast AltTab in den letzten %2$d Monaten %1$@ Mal verwendet.";
